@@ -72,13 +72,13 @@ import {
 import {
   handleChatbot,
   shouldHandleChatbot,
+  unwrapMessage,
   isChatbotPmEnabled,
   isChatbotGroupEnabled,
   setChatbotPm,
   setChatbotGroup,
   clearChatbotHistory,
 } from './features/chatbot.js';
-import { unwrapMessage } from './features/message-content.js';
 import { handleUpdate } from './features/update.js';
 import {
   handleAutoTyping,
