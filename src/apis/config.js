@@ -13,6 +13,8 @@
  * ══════════════════════════════════════════════════════════
  */
 
+import { parseAudioDownload } from './audio.js';
+
 // ── Shared helpers ─────────────────────────────────────────────────────────────
 
 export function fmtViews(v) {
@@ -164,9 +166,24 @@ export const ytSearchAPIs = [
 
 export const ytMp3APIs = [
   {
+    name: 'nexray-ytmp3',
+    url: 'https://api.nexray.eu.cc/downloader/ytmp3',
+    enabled: true,
+    params: (url) => ({ url }),
+    parse: parseAudioDownload,
+  },
+  {
+    name: 'davidcyril-ytmp3-v2',
+    url: 'https://apis.davidcyriltech.my.id/download/ytmp3-v2',
+    enabled: true,
+    david: true,
+    params: (url) => ({ url }),
+    parse: parseAudioDownload,
+  },
+  {
     name:    'eliteprotech',
     url:     'https://eliteprotech-apis.zone.id/ytmp3',
-    enabled: true, // ← captcha wall — re-enable if it clears
+    enabled: false, // captcha wall; do not delay working providers
     params:  (url) => ({ url }),
     parse:   (data) => {
       if (!data?.status) throw new Error(data?.message || 'eliteprotech mp3 failed');
@@ -208,13 +225,13 @@ export const ytMp3APIs = [
   },
 ];
 
-// Dedicated APIs keep !music and !song independent from the original !mp3
-// provider chain.
+// Retained for compatibility; music.js uses the shared URL-based chain above
+// for !mp3, !music and !song so every alias gets the same working fallbacks.
 export const dedicatedMusicAPIs = {
   music: {
     name: 'davidcyril-play',
-    url: 'https://apis.davidcyriltech.my.id/endpoints/download/#play-music-v2',
-    requiresApiKey: true,
+    url: 'https://apis.davidcyriltech.my.id/play-v2',
+    david: true,
     params: (query) => ({ query }),
     parse: (data) => {
       if (data?.status === false || data?.success === false) {
@@ -246,7 +263,7 @@ export const dedicatedMusicAPIs = {
   song: {
     name: 'davidcyril-song',
     url: 'https://apis.davidcyriltech.my.id/song',
-    requiresApiKey: true,
+    david: true,
     params: (query) => ({ query }),
     parse: (data) => {
       if (data?.status === false || data?.success === false) {
