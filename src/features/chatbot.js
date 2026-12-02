@@ -10,7 +10,30 @@
 
 import { getState, setState } from './state.js';
 import { getAssistantReply } from './ai-client.js';
-import { messageContext, jidIdentity } from './message-content.js';
+
+export function unwrapMessage(message) {
+  let current = message || {};
+  for (let depth = 0; depth < 8; depth++) {
+    const next = current.ephemeralMessage?.message || current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message || current.viewOnceMessageV2Extension?.message ||
+      current.editedMessage?.message || current.documentWithCaptionMessage?.message;
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
+export function messageContext(message) {
+  for (const value of Object.values(unwrapMessage(message))) {
+    if (value && typeof value === 'object' && value.contextInfo) return value.contextInfo;
+  }
+  return {};
+}
+
+export function jidIdentity(jid) {
+  const [local, domain = ''] = String(jid || '').split('@');
+  return local ? `${local.split(':')[0]}@${domain === 'c.us' ? 's.whatsapp.net' : domain}` : '';
+}
 
 let pmEnabled    = getState('chatbot_pm',    process.env.CHATBOT_PM_ENABLED    === 'true');
 let groupEnabled = getState('chatbot_group', process.env.CHATBOT_GROUP_ENABLED === 'true');

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { downloadAudioFromApi } from '../apis/audio.js';
+import { downloadAudioFromApi } from '../apis/config.js';
 
 const API = 'https://apis.davidcyriltech.my.id';
 const getDavidApiKey = () => (process.env.DAVID_API_KEY || '').trim();

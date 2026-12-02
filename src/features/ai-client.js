@@ -18,6 +18,34 @@ const ASSISTANT_RULES = [
   'If the request is unclear, ask one focused follow-up question.',
 ].join(' ');
 
+export function normalizeAssistantReply(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  // Preserve code and normal repeated words. Some proxy APIs concatenate
+  // several identical copies of a COMPLETE answer into a single result.
+  if (!text || text.includes('```')) return text;
+  const compact = text.replace(/\s/g, '');
+  if (compact.length < 48) return text;
+  // Find the smallest repeating block in linear time (no costly backtracking).
+  const prefix = new Uint32Array(compact.length);
+  for (let i = 1; i < compact.length; i++) {
+    let j = prefix[i - 1];
+    while (j && compact[i] !== compact[j]) j = prefix[j - 1];
+    if (compact[i] === compact[j]) j++;
+    prefix[i] = j;
+  }
+  const period = compact.length - prefix[compact.length - 1];
+  if (period < 24 || period === compact.length || compact.length % period !== 0) return text;
+  let count = 0;
+  let end = 0;
+  while (end < text.length && count < period) {
+    if (!/\s/.test(text[end])) count++;
+    end++;
+  }
+  const first = text.slice(0, end).trim();
+  if (first.split(/\s+/).length < 4) return text;
+  return first;
+}
+
 export function textFromResponse(data) {
   if (!data || typeof data !== 'object' || data.error ||
       data.success === false || data.status === false ||
@@ -57,13 +85,14 @@ export function textFromResponse(data) {
 
   const value = candidates.find(item => typeof item === 'string' && item.trim());
   const text = value?.trim() || '';
-  return /^(?:<!doctype|<html|<head|<body)\b/i.test(text) ? '' : text;
+  return /^(?:<!doctype|<html|<head|<body)\b/i.test(text) ? '' : normalizeAssistantReply(text);
 }
 
 function buildPrompt(message, history, botName) {
   const recent = Array.isArray(history) ? history.slice(-6) : [];
   const transcript = recent
-    .map(item => `${item.role === 'assistant' ? botName : 'User'}: ${item.content}`)
+    .map(item => `${item.role === 'assistant' ? botName : 'User'}: ${
+      item.role === 'assistant' ? normalizeAssistantReply(item.content) : item.content}`)
     .join('\n');
 
   return [
@@ -87,6 +116,12 @@ async function callProvider(name, url, params, headers) {
     } catch (error) {
       lastError = error;
       const status = error?.response?.status;
+      if (attempt === 0 && headers?.['X-API-Key'] && [401, 403].includes(status)) {
+        // Verified public access works when a stale saved key is rejected.
+        headers = { ...headers };
+        delete headers['X-API-Key'];
+        continue;
+      }
       if (attempt === 0 && (status === 408 || status === 425 || status === 429 || status >= 500)) {
         await new Promise(resolve => setTimeout(resolve, 900));
         continue;
@@ -142,6 +177,8 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
   ];
 
   const errors = [];
+  // Deliberately sequential: a successful provider returns immediately.
+  // Never collect/concatenate answers from multiple providers.
   for (const provider of providers) {
     try {
       const reply = await callProvider(provider.name, provider.url, provider.params, provider.headers);

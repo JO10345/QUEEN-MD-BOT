@@ -3,8 +3,44 @@
  * Provider order lives in src/apis/config.js, not in separate alias branches.
  */
 import ytSearch from 'yt-search';
-import { ytMp3APIs } from '../apis/config.js';
-import { downloadAudioFromApi } from '../apis/audio.js';
+import axios from 'axios';
+import { ytMp3APIs, ytSearchAPIs, downloadAudioFromApi } from '../apis/config.js';
+
+export async function searchMusic(query) {
+  // Keep the original search first; only recover if it errors or returns empty.
+  try {
+    const results = await ytSearch(query);
+    if (results?.videos?.length) return results;
+  } catch (error) {
+    console.warn(`[Music search] original search failed (${error.code || 'search/parse error'}); trying fallback`);
+  }
+  // This verified endpoint returns search metadata as well as a download link.
+  // Use only its selected video's title/URL here; downloading stays separate.
+  try {
+    const { data } = await axios.get('https://api.nexray.eu.cc/downloader/ytplay', {
+      params: { q: query }, timeout: 30_000,
+    });
+    const result = data?.result || data?.data;
+    const url = youtubeUrl(result?.url || (result?.id ? `https://youtu.be/${result.id}` : ''));
+    if (data?.status !== false && result?.title && url) {
+      return { videos: [{ title: result.title, url }] };
+    }
+  } catch (error) {
+    console.warn(`[Music search] nexray failed (${error.response?.status || error.code || 'invalid response'})`);
+  }
+  const backups = ytSearchAPIs.filter(api => api.enabled)
+    .sort((a, b) => Number(b.name === 'hector') - Number(a.name === 'hector'));
+  for (const api of backups) {
+    try {
+      const { data } = await axios.get(api.url, { params: api.params(query), timeout: 20_000 });
+      const videos = api.parse(data);
+      if (videos.length) return { videos };
+    } catch (error) {
+      console.warn(`[Music search] ${api.name} failed (${error.response?.status || error.code || 'invalid response'})`);
+    }
+  }
+  throw new Error('Song search is temporarily unavailable');
+}
 
 export function youtubeUrl(input) {
   try {
@@ -39,11 +75,12 @@ export async function handleMusic(sock, msg, query, command = 'mp3') {
     }, { quoted: msg });
   }
   try {
+    // Same search -> selected song title -> download flow as the original bot.
     let videoUrl = youtubeUrl(input);
     let title = input;
     if (!videoUrl) {
       await sock.sendMessage(jid, { text: `🔍 *Searching for:* _${input}_...` });
-      const results = await ytSearch(input);
+      const results = await searchMusic(input);
       const video = results?.videos?.[0];
       if (!video) {
         return sock.sendMessage(jid, { text: `❌ No results found for *"${input}"*.` }, { quoted: msg });
