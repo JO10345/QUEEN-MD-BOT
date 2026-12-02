@@ -71,12 +71,14 @@ import {
 } from './features/autoreact.js';
 import {
   handleChatbot,
+  shouldHandleChatbot,
   isChatbotPmEnabled,
   isChatbotGroupEnabled,
   setChatbotPm,
   setChatbotGroup,
   clearChatbotHistory,
 } from './features/chatbot.js';
+import { unwrapMessage } from './features/message-content.js';
 import { handleUpdate } from './features/update.js';
 import {
   handleAutoTyping,
@@ -599,16 +601,7 @@ function getBody(msg) {
 
   // Unwrap common message wrappers (ephemeral, view-once, edited, etc.)
   // Also handle the messageContextInfo wrapper used by WhatsApp Business.
-  const inner =
-    m.ephemeralMessage?.message            ||
-    m.viewOnceMessage?.message             ||
-    m.viewOnceMessageV2?.message           ||
-    m.viewOnceMessageV2Extension?.message  ||
-    // Edited messages: WA wraps the new text inside editedMessage
-    m.editedMessage?.message               ||
-    // Document-with-caption from WA Business
-    m.documentWithCaptionMessage?.message  ||
-    m;
+  const inner = unwrapMessage(m);
 
   return (
     inner.conversation                                           ||
@@ -2031,7 +2024,7 @@ function attachMessageHandler(
             jid.endsWith('@c.us') || jid.endsWith('@lid');
           const chatbotOn = (isPm && isChatbotPmEnabled()) || (isGroup && isChatbotGroupEnabled());
           let handled = false;
-          if (chatbotOn) {
+          if (chatbotOn && shouldHandleChatbot(sock, msg, body, sock.user?.id || '')) {
             if (!rateOk(jid)) continue;
             await humanDelay('medium'); // chatbot: read msg + start thinking delay
             handled = await handleChatbot(sock, msg, body, sock.user?.id || '');
