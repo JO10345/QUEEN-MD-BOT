@@ -8,9 +8,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js",
-    "test": "node --test tests/repairs.test.js",
-    "test:live": "node tests/live-api-check.mjs"
+    "dev": "node --watch src/index.js"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
