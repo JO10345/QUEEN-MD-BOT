@@ -1,8 +1,7 @@
 /**
  * Shared AI client for !ai and the automatic chatbot.
  *
- * David Cyril's GPT endpoints are primary when DAVID_API_KEY is configured.
- * Other public providers remain as short-timeout fallbacks.
+ * Requested Gemini / Claude endpoints, then Nexray DeepSearch fallback.
  */
 
 import axios from 'axios';
@@ -19,7 +18,10 @@ const ASSISTANT_RULES = [
   'If the request is unclear, ask one focused follow-up question.',
 ].join(' ');
 
-function textFromResponse(data) {
+export function textFromResponse(data) {
+  if (!data || typeof data !== 'object' || data.error ||
+      data.success === false || data.status === false ||
+      (typeof data.status === 'number' && data.status >= 400)) return '';
   const contentText = (value) => Array.isArray(value)
     ? value.map(item => typeof item === 'string' ? item : item?.text || item?.content || '')
       .filter(Boolean).join('\n')
@@ -54,7 +56,8 @@ function textFromResponse(data) {
   ];
 
   const value = candidates.find(item => typeof item === 'string' && item.trim());
-  return value?.trim() || '';
+  const text = value?.trim() || '';
+  return /^(?:<!doctype|<html|<head|<body)\b/i.test(text) ? '' : text;
 }
 
 function buildPrompt(message, history, botName) {
@@ -77,7 +80,7 @@ async function callProvider(name, url, params, headers) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       response = await axios.get(url, {
-        params, timeout: 18_000,
+        params, timeout: 30_000, maxContentLength: 1024 * 1024,
         headers: { 'User-Agent': 'Queen-MD-Bot/3.1', ...headers },
       });
       break;
@@ -94,8 +97,9 @@ async function callProvider(name, url, params, headers) {
   if (!response) throw lastError || new Error(`${name} request failed`);
   const { data } = response;
 
-  if (data?.success === false || data?.status === false) {
-    throw new Error(data?.message || `${name} returned an error`);
+  if (data?.success === false || data?.status === false || data?.error ||
+      (typeof data?.status === 'number' && data.status >= 400)) {
+    throw new Error(`${name} returned an error`);
   }
 
   const reply = textFromResponse(data);
@@ -111,46 +115,24 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
       url: CUSTOM_URL,
       params: { prompt },
     }] : []),
-    ...(DAVID_API_KEY ? [
+    ...[
       {
-        name: 'David Claude Sonnet 4.6',
-        url: 'https://apis.davidcyriltech.my.id/ai/claude-sonnet-4.6',
+        name: 'David Gemini 3.1 Pro',
+        url: 'https://apis.davidcyriltech.my.id/ai/gemini-3.1-pro',
         params: { prompt },
         headers: DAVID_HEADERS,
       },
       {
-        name: 'David GPT-5',
-        url: 'https://apis.davidcyriltech.my.id/ai/gpt-5',
+        name: 'David Claude Opus 4.5',
+        url: 'https://apis.davidcyriltech.my.id/ai/claude-opus-4.5',
         params: { prompt },
         headers: DAVID_HEADERS,
       },
-      {
-        name: 'David GPT-5.3 Chat',
-        url: 'https://apis.davidcyriltech.my.id/ai/gpt-5.3-chat',
-        params: { prompt },
-        headers: DAVID_HEADERS,
-      },
-      {
-        name: 'David GPT-4o',
-        url: 'https://apis.davidcyriltech.my.id/ai/gpt-4o',
-        params: { prompt },
-        headers: DAVID_HEADERS,
-      },
-    ] : []),
+    ],
     {
-      name: 'EliteProtech ChatGPT',
-      url: 'https://eliteprotech-apis.zone.id/ai/chatgpt',
-      params: { prompt },
-    },
-    {
-      name: 'EliteProtech NoteGPT',
-      url: 'https://eliteprotech-apis.zone.id/ai/notegpt',
-      params: { prompt },
-    },
-    {
-      name: 'AI fallback',
-      url: 'https://all-in-1-ais.officialhectormanuel.workers.dev/',
-      params: { query: prompt, model: process.env.AI_MODEL || 'gemini' },
+      name: 'Nexray DeepSearch',
+      url: 'https://api.nexray.eu.cc/ai/deepsearch',
+      params: { text: prompt },
     },
     {
       name: 'GPT fallback',
@@ -160,11 +142,7 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
   ];
 
   const errors = [];
-  const primary = providers.slice(0, CUSTOM_URL ? 3 : 2);
-  const rest = providers.slice(CUSTOM_URL ? 3 : 2);
-  const offset = (getAssistantReply._offset = ((getAssistantReply._offset || 0) + 1) % primary.length);
-  const ordered = [...primary.slice(offset), ...primary.slice(0, offset), ...rest];
-  for (const provider of ordered) {
+  for (const provider of providers) {
     try {
       const reply = await callProvider(provider.name, provider.url, provider.params, provider.headers);
       if (errors.length) {
@@ -172,7 +150,8 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
       }
       return reply;
     } catch (error) {
-      const messageText = error?.message || String(error);
+      // Never log Axios configuration, request URLs, keys or chat prompts.
+      const messageText = error.response?.status || error.code || 'invalid response';
       errors.push(`${provider.name}: ${messageText}`);
       console.warn(`[AI] ${provider.name} failed: ${messageText}`);
     }

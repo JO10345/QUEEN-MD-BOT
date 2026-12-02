@@ -2,13 +2,15 @@
  * Chatbot Feature — auto-replies to non-command messages.
  *
  * - Shows typing indicator while AI works
- * - In groups: only replies when @mentioned or replied-to
+ * - In enabled groups: replies to messages (CHATBOT_GROUP_MODE=mentions
+ *   restores mention/reply-only behaviour)
  * - In PMs: replies to every non-command message
  * - Per-sender conversation history
  */
 
 import { getState, setState } from './state.js';
 import { getAssistantReply } from './ai-client.js';
+import { messageContext, jidIdentity } from './message-content.js';
 
 let pmEnabled    = getState('chatbot_pm',    process.env.CHATBOT_PM_ENABLED    === 'true');
 let groupEnabled = getState('chatbot_group', process.env.CHATBOT_GROUP_ENABLED === 'true');
@@ -33,10 +35,6 @@ export function isChatbotGroupEnabled() { return groupEnabled; }
 export function setChatbotPm(v)    { pmEnabled    = Boolean(v); setState('chatbot_pm',    pmEnabled); }
 export function setChatbotGroup(v) { groupEnabled = Boolean(v); setState('chatbot_group', groupEnabled); }
 
-function bareJid(jid) {
-  return (jid || '').split(':')[0].split('@')[0];
-}
-
 function cleanReply(text) {
   if (!text) return '';
   return text.replace(/^\s*(Bot|Assistant)\s*:\s*/i, '').trim();
@@ -58,9 +56,17 @@ function typingFinishDelay(text) {
   return new Promise(r => setTimeout(r, ms));
 }
 
-export async function handleChatbot(sock, msg, body, botJid) {
-  const jid = msg.key.remoteJid;
+export function shouldHandleChatbot(sock, msg, body, botJid) {
+  const jid = msg.key?.remoteJid;
   if (!jid) return false;
+  const text = String(body || '').trim();
+  if (!text || text.startsWith(process.env.PREFIX || '!')) return false;
+  if (msg.key.fromMe) {
+    const ownIds = [botJid, sock.user?.id, sock.user?.lid, sock.user?.phoneNumber]
+      .map(jidIdentity).filter(Boolean);
+    // Allow "message yourself", but never answer outgoing group/other-PM text.
+    if (jid.endsWith('@g.us') || !ownIds.includes(jidIdentity(jid))) return false;
+  }
 
   const isGroup = jid.endsWith('@g.us');
   const isPm    = jid.endsWith('@s.whatsapp.net') ||
@@ -70,45 +76,54 @@ export async function handleChatbot(sock, msg, body, botJid) {
   if (isPm    && !pmEnabled)    return false;
   if (!isGroup && !isPm)        return false;
 
-  let cleanBody = (body || '').trim();
-
-  if (isGroup) {
-    const ctx       = msg.message?.extendedTextMessage?.contextInfo || {};
+  if (isGroup && process.env.CHATBOT_GROUP_MODE?.toLowerCase() === 'mentions') {
+    const ctx       = messageContext(msg.message);
     const mentioned = ctx.mentionedJid || [];
     const repliedTo = ctx.participant  || '';
-    const botBare   = bareJid(botJid);
+    const botIds = new Set([botJid, sock.user?.id, sock.user?.lid, sock.user?.phoneNumber]
+      .map(jidIdentity).filter(Boolean));
 
-    const isMentioned  = botBare && mentioned.some(m => bareJid(m) === botBare);
-    const isReplyToBot = botBare && bareJid(repliedTo) === botBare;
+    const isMentioned  = mentioned.some(m => botIds.has(jidIdentity(m)));
+    const isReplyToBot = botIds.has(jidIdentity(repliedTo));
 
     if (!isMentioned && !isReplyToBot) return false;
-
-    cleanBody = cleanBody.replace(/@\d+/g, '').trim();
-    if (!cleanBody) return false;
+    if (!text.replace(/@\d+/g, '').trim()) return false;
   }
+  return true;
+}
+
+export async function handleChatbot(sock, msg, body, botJid) {
+  if (!shouldHandleChatbot(sock, msg, body, botJid)) return false;
+  const jid = msg.key.remoteJid;
+  const cleanBody = (jid.endsWith('@g.us')
+    ? String(body || '').replace(/@\d+/g, '')
+    : String(body || '')).trim();
+  if (!cleanBody) return false;
 
   const sender = msg.key.participant || jid;
-  if (inflight.has(sender)) return false;
-  inflight.add(sender);
+  const historyKey = `${jidIdentity(sock.user?.id || botJid)}|${jid}|${sender}`;
+  if (inflight.has(historyKey)) return false;
+  inflight.add(historyKey);
 
-  const histLimit = parseInt(process.env.AI_HISTORY_LIMIT || '6');
+  const histLimit = Math.max(1, Math.min(20, parseInt(process.env.AI_HISTORY_LIMIT || '6') || 6));
   const botName   = process.env.BOT_NAME || 'Queen MD Bot';
   let stopTyping = async () => {};
 
   try {
     stopTyping = await startTyping(sock, jid);
-    let history = histories.get(sender) || [];
+    let history = [...(histories.get(historyKey) || [])];
     const rawReply = await getAssistantReply({
       message: cleanBody,
       history,
       botName,
     });
     const reply = cleanReply(rawReply);
+    if (!reply) throw new Error('AI returned an empty reply');
 
     history.push({ role: 'user', content: cleanBody });
     history.push({ role: 'assistant', content: reply });
     if (history.length > histLimit * 2) history = history.slice(-histLimit * 2);
-    histories.set(sender, history);
+    histories.set(historyKey, history);
     pruneHistories();
 
     await typingFinishDelay(reply);
@@ -126,7 +141,7 @@ export async function handleChatbot(sock, msg, body, botJid) {
     );
     return false;
   } finally {
-    inflight.delete(sender);
+    inflight.delete(historyKey);
   }
 }
 
@@ -144,6 +159,10 @@ async function sendWithFallback(sock, jid, text, quotedMsg) {
 }
 
 export function clearChatbotHistory(sender) {
-  if (sender) histories.delete(sender);
+  if (sender) {
+    for (const key of histories.keys()) {
+      if (key.endsWith(`|${sender}`)) histories.delete(key);
+    }
+  }
   else histories.clear();
 }

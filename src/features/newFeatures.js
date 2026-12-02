@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { downloadAudioFromApi } from '../apis/audio.js';
 
 const API = 'https://apis.davidcyriltech.my.id';
 const getDavidApiKey = () => (process.env.DAVID_API_KEY || '').trim();
@@ -197,6 +198,7 @@ function findDownloadUrl(value, depth = 0) {
 
 export async function handleSpotify(sock, msg, query) {
   const jid = msg.key.remoteJid;
+  const selectionKey = `${sock.user?.id || ''}|${jid}|${msg.key.participant || jid}`;
   const input = String(query || '').trim();
   if (!input) {
     return sock.sendMessage(jid, {
@@ -209,9 +211,9 @@ export async function handleSpotify(sock, msg, query) {
   let link = '';
 
   if (selection) {
-    const pending = pendingSpotify.get(jid);
+    const pending = pendingSpotify.get(selectionKey);
     if (!pending || Date.now() - pending.ts > SPOTIFY_SELECTION_TTL_MS) {
-      pendingSpotify.delete(jid);
+      pendingSpotify.delete(selectionKey);
       return sock.sendMessage(jid, {
         text: '❌ No recent Spotify results. Search first with *!sp <song or artist>*.',
       }, { quoted: msg });
@@ -228,7 +230,11 @@ export async function handleSpotify(sock, msg, query) {
   } else {
     try {
       const results = await searchSpotify(input);
-      pendingSpotify.set(jid, { results, ts: Date.now() });
+      for (const [key, value] of pendingSpotify) {
+        if (Date.now() - value.ts > SPOTIFY_SELECTION_TTL_MS) pendingSpotify.delete(key);
+      }
+      if (pendingSpotify.size >= 200) pendingSpotify.delete(pendingSpotify.keys().next().value);
+      pendingSpotify.set(selectionKey, { results, ts: Date.now() });
       const lines = results.map((track, index) =>
         `*${index + 1}.* ${clean(track.title)}${track.artist ? ` — ${clean(track.artist)}` : ''}` +
         (track.duration ? `\n   ⏱️ ${clean(track.duration)}` : '')
@@ -252,83 +258,46 @@ export async function handleSpotify(sock, msg, query) {
   }, { quoted: msg });
 
   let lastError = null;
-  const davidKey = getDavidApiKey();
   const downloaders = [
-    {
-      name: 'Nexray Spotify',
-      url: 'https://api.nexray.eu.cc/downloader/spotify',
-      params: { url: link },
-    },
     {
       name: 'David spotifydl2',
       url: `${API}/spotifydl2`,
-      params: { url: link, ...(davidKey ? { apikey: davidKey } : {}) },
-      headers: davidKey ? { 'X-API-Key': davidKey } : undefined,
+      david: true,
+      params: (url) => ({ url }),
     },
     {
       name: 'David spotifydl',
       url: `${API}/spotifydl`,
-      params: { url: link, ...(davidKey ? { apikey: davidKey } : {}) },
-      headers: davidKey ? { 'X-API-Key': davidKey } : undefined,
+      david: true,
+      params: (url) => ({ url }),
+    },
+    {
+      name: 'Nexray Spotify',
+      url: 'https://api.nexray.eu.cc/downloader/spotify',
+      params: (url) => ({ url }),
     },
   ];
   for (const provider of downloaders) {
     try {
-      const response = await axios.get(provider.url, {
-        params: provider.params,
-        headers: provider.headers,
-        timeout: 45_000,
-        maxContentLength: 50 * 1024 * 1024,
-      });
-      let data = response.data;
-      let directAudio = null;
-      if (Buffer.isBuffer(data) || data instanceof ArrayBuffer) {
-        const raw = Buffer.from(data);
-        if (isAudioFile(raw, response.headers?.['content-type'])) directAudio = raw;
-        else data = parseJsonBuffer(raw) || {};
-      } else if (typeof data === 'string') {
-        data = parseJsonBuffer(Buffer.from(data)) || data;
-      }
-      if (data?.success === false || data?.status === false) {
-        throw new Error(data?.message || 'Spotify downloader failed');
-      }
-      let buffer = directAudio;
-      let audioContentType = directAudio ? response.headers?.['content-type'] : '';
-      if (!buffer) {
-        const downloadUrl = findDownloadUrl(data);
-        if (!downloadUrl) throw new Error(data?.message || 'No audio link returned');
-        const audio = await axios.get(downloadUrl, {
-          responseType: 'arraybuffer',
-          timeout: 120_000,
-          maxContentLength: 50 * 1024 * 1024,
-          maxBodyLength: 50 * 1024 * 1024,
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-        });
-        buffer = Buffer.from(audio.data);
-        audioContentType = audio.headers?.['content-type'];
-      }
-      if (buffer.length < 5_000 || !isAudioFile(buffer, audioContentType)) {
-        throw new Error(`${provider.name} did not return a valid audio file`);
-      }
-      const title = data?.title || data?.result?.title || data?.data?.title ||
-        selected?.title || 'Spotify track';
+      const { buf: buffer, title: dlTitle, mimetype } = await downloadAudioFromApi(provider, link);
+      const title = dlTitle || selected?.title || 'Spotify track';
       await sock.sendMessage(jid, {
         audio: buffer,
-        mimetype: audioMimeFromBuffer(buffer, audioContentType),
+        mimetype,
         ptt: false,
       }, { quoted: msg });
       await sock.sendMessage(jid, {
         text: `✅ *${clean(title)}* downloaded from Spotify.`,
       }, { quoted: msg });
-      pendingSpotify.delete(jid);
+      pendingSpotify.delete(selectionKey);
       return;
     } catch (error) {
       lastError = error;
-      console.warn(`[Spotify] ${provider.name} failed: ${error.message}`);
+      console.warn(`[Spotify] ${provider.name} failed (${error.response?.status || error.code || 'download/send error'})`);
     }
   }
 
-  const keyHint = /api key|required|missing_api_key/i.test(lastError?.message || '')
+  const keyHint = [401, 403].includes(lastError?.response?.status)
     ? '\nCheck that *DAVID_API_KEY* is configured in the bot environment.'
     : '';
   return sock.sendMessage(jid, {
