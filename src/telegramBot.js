@@ -249,6 +249,8 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
               `4. Enter the new code\n\n` +
               `To restore a session on a new server, copy the entire auth_info folder — not just creds.json.`
             );
+          } else if (reason === 'pairing_expired') {
+            send(chatId, `⌛ *Pairing code expired for +${p}.*\nRun \`/pair ${p}\` again for a fresh code.`);
           } else if (reason === 'pairing_failed') {
             send(chatId,
               `❌ *Pairing failed for +${p}*\n\n` +

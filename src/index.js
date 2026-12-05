@@ -17,6 +17,7 @@ import { fileURLToPath } from 'url';
 
 import {
   createSession,
+  configureSessionPersistence,
   cleanTempFiles,
   AUTH_BASE,
   MAX_SESSIONS,
@@ -114,7 +115,7 @@ async function restoreSessions() {
       await createSession(phone, {
         onPairingCode: (code) => {
           const formatted = code.match(/.{1,4}/g)?.join('-') ?? code;
-          console.log(`🔑 [${phone}] Re-pairing needed. Code: ${formatted}`);
+          console.log(`🔑 [${phone}] Re-pairing needed; delivering code privately`);
           console.log(`   → Enter in WhatsApp: Settings → Linked Devices → Link with phone number`);
           tgNotify(
             `🔑 *Pairing code for +${phone}*\n\n` +
@@ -205,6 +206,8 @@ setInterval(() => {
 // ── Main ───────────────────────────────────────────────────────────────────────
 
 async function main() {
+  // Both pairing entry points use the same saved-session registry.
+  configureSessionPersistence({ onSaveSession: saveSession, onRemoveSession: removeSession });
   // 1. Start Telegram pairing bot
   startTelegramBot({ onRemoveSession: removeSession, onSaveSession: saveSession });
 

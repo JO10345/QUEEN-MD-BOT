@@ -417,6 +417,17 @@ function trackBadMac(phone) {
 // ── Session Registry ───────────────────────────────────────────────────────────
 
 const sessions      = new Map();
+// One shared reservation pool for Telegram, WhatsApp and reconnect starts.
+const startingSessions = new Map();
+let sessionPersistence = null;
+const whatsappPairCooldowns = new Map();
+
+export function configureSessionPersistence({ onSaveSession, onRemoveSession }) {
+  if (typeof onSaveSession !== 'function' || typeof onRemoveSession !== 'function') {
+    throw new Error('Session persistence callbacks are required');
+  }
+  sessionPersistence = { onSaveSession, onRemoveSession };
+}
 const retryCount    = new Map();   // phone → retry attempts (survives session recreation)
 const reconnecting  = new Set();   // phones currently in reconnect delay (prevents duplicates)
 const reconnectTimers = new Map(); // phone → delayed reconnect timer
@@ -481,7 +492,11 @@ function pruneSeenSet(seenMap) {
 }
 
 export function getSessions() {
-  return Array.from(sessions.values()).map(s => ({
+  const list = Array.from(sessions.values());
+  for (const [phone, createdAt] of startingSessions) {
+    if (!sessions.has(phone)) list.push({ phone, createdAt, status: 'connecting', retries: 0 });
+  }
+  return list.map(s => ({
     phone:     s.phone,
     status:    s.status,
     jid:       s.jid || '—',
@@ -490,9 +505,12 @@ export function getSessions() {
   }));
 }
 
-export function getSessionCount() { return sessions.size; }
+export function getSessionCount() {
+  return new Set([...sessions.keys(), ...startingSessions.keys()]).size;
+}
 
 export function isSessionActive(phone) {
+  if (startingSessions.has(phone)) return true;
   const s = sessions.get(phone);
   return !!(s && (s.status === 'connected' || s.status === 'connecting' || s.status === 'waiting_code'));
 }
@@ -539,6 +557,7 @@ function _teardownSocket(phone) {
   if (s._watchdog)          clearInterval(s._watchdog);
   if (s._proactiveRefresh)  clearTimeout(s._proactiveRefresh);
   if (s._snapshotInterval)  clearInterval(s._snapshotInterval);
+  if (s._pairingExpiry)     clearTimeout(s._pairingExpiry);
   return true;
 }
 
@@ -817,6 +836,7 @@ function buildHelpText(category, botIsPublic = true, sessionId = '') {
     lines.push(`👀 View-Once     ${voOn}  › ${P}viewonce on/off  ·  ${P}vv (reply to reveal)`);
     lines.push(`🗑️ Anti-Delete   ${adOn}  › ${P}antidelete on/off`);
     lines.push(`🎨 Customise  › ${P}setppbot · ${P}setbio · ${P}update`);
+    lines.push(`🔗 Pair a number  › ${P}pair <country-code + number>  (private chat)`);
     lines.push(``);
     lines.push(`╰─────── ❀ ───────╯`);
     lines.push(`_♡ Powered by ${BOT_NAME} ♡_`);
@@ -972,6 +992,8 @@ async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, 
     }, { quoted: msg });
     return;
   }
+
+  if (cmd === 'pair') return handleWhatsAppPairing(sock, msg, args, sessionPhone);
 
   // ── Mode toggle ─────────────────────────────────────────────────────────────
   if (cmd === 'public') {
@@ -2170,20 +2192,107 @@ async function sendWelcomeMessage(sock, phone) {
 
 // ── Session Factory ────────────────────────────────────────────────────────────
 
-export async function createSession(phone, {
+export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') {
+  const jid = msg.key?.remoteJid || '';
+  const reply = text => sock.sendMessage(jid, { text }, { quoted: msg });
+  if (!BOT_PUBLIC || !isBotPublic(sessionPhone)) {
+    return reply('🔒 Pairing is closed while the bot is private.');
+  }
+  if (!/@(?:s\.whatsapp\.net|c\.us|lid)$/.test(jid)) {
+    return reply(`🔐 For privacy, send *${PREFIX}pair <number>* in a private chat with this bot. Pairing codes are never posted in groups.`);
+  }
+  const raw = String(args || '').trim();
+  const phone = raw.replace(/[+\s()-]/g, '');
+  if (!/^[1-9]\d{6,14}$/.test(phone)) {
+    return reply(`❌ Use *${PREFIX}pair <number>* with the country code.\nExample: *${PREFIX}pair 923001234567*\nDo not include the local leading zero.`);
+  }
+  if (!sessionPersistence) return reply('⚠️ Pairing is not ready. Restart the bot and try again.');
+  if (isSessionActive(phone)) return reply('⚠️ That number is already connected or being paired. Check Telegram /sessions.');
+  if (getSessionCount() >= MAX_SESSIONS) return reply(`🚫 All ${MAX_SESSIONS} session slots are in use. Remove a session through Telegram first.`);
+
+  const now = Date.now();
+  for (const [key, until] of whatsappPairCooldowns) {
+    if (until <= now) whatsappPairCooldowns.delete(key);
+  }
+  const requester = jid.replace(/:\d+(?=@)/, '');
+  if ((whatsappPairCooldowns.get(requester) || 0) > now) {
+    return reply('⏳ Please wait one minute before requesting another pairing code.');
+  }
+  whatsappPairCooldowns.set(requester, now + 60_000);
+  // Keep callback sends self-contained: Baileys invokes them without awaiting.
+  const notify = text => sock.sendMessage(jid, { text }).catch(() => {
+    console.warn('[WhatsApp pair] Could not deliver a private pairing update');
+  });
+  let connectedNoticeSent = false;
+  let failureNotified = false;
+  const failure = () => {
+    if (failureNotified) return;
+    failureNotified = true;
+    return notify(`❌ Pairing could not complete. Wait a minute and try *${PREFIX}pair ${phone}* again.`);
+  };
+  try {
+    await reply(`⏳ Preparing a pairing code for *+${phone}*...`);
+    await createSession(phone, {
+      onPairingCode: code => {
+        connectedNoticeSent = false;
+        failureNotified = false;
+        const formatted = String(code).replace(/-/g, '').match(/.{1,4}/g)?.join('-') || code;
+        return notify(
+          `🔑 *Pairing code for +${phone}*\n\n\`${formatted}\`\n\n` +
+          `On that phone: *WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead*.\n\n` +
+          `Enter this code promptly. Only link an account you own or have permission to manage. Never share the code.`
+        );
+      },
+      onConnected: () => {
+        try { sessionPersistence.onSaveSession(phone); }
+        catch {
+          console.error('[WhatsApp pair] Could not save session for restart');
+          return notify('⚠️ Connected, but saving the session failed. Check the host storage before restarting.');
+        }
+        if (connectedNoticeSent) return;
+        connectedNoticeSent = true;
+        return notify(`✅ *+${phone} is connected!*\nIt now appears in Telegram */sessions* alongside Telegram-paired sessions.\nSend *${PREFIX}help* from the linked account to see commands.`);
+      },
+      onDisconnected: (number, reason) => {
+        if (['logged_out', 'forbidden'].includes(reason)) {
+          try { sessionPersistence.onRemoveSession(number); }
+          catch { console.error('[WhatsApp pair] Could not remove saved session'); }
+          return notify(`🔴 The session for *+${number}* ended. Use *${PREFIX}pair ${number}* to pair again.`);
+        }
+        if (reason === 'pairing_failed') return failure();
+        if (reason === 'pairing_expired') {
+          return notify(`⌛ The pairing code expired. Send *${PREFIX}pair ${number}* again for a fresh code.`);
+        }
+        // Do not send a notification for each temporary reconnect.
+      },
+      onError: failure,
+    });
+  } catch (error) {
+    console.warn(`[WhatsApp pair] Start failed (${error.code || 'session unavailable'})`);
+    return failure();
+  }
+}
+
+export async function createSession(phone, callbacks = {}) {
+  // Reserve synchronously, before any auth/network awaits. Without this,
+  // simultaneous Telegram/WhatsApp requests can start two sockets or exceed
+  // MAX_SESSIONS while the first start is still loading its auth state.
+  if (isSessionActive(phone)) throw new Error('This session is already active or starting.');
+  if (getSessionCount() >= MAX_SESSIONS) throw new Error('Maximum sessions reached. Remove a session first.');
+  startingSessions.set(phone, Date.now());
+  try {
+    return await openSession(phone, callbacks);
+  } finally {
+    startingSessions.delete(phone);
+  }
+}
+
+async function openSession(phone, {
   onPairingCode  = () => {},
   onConnected    = () => {},
   onDisconnected = () => {},
   onError        = () => {},
 } = {}) {
-
-  if (sessions.has(phone) && isSessionActive(phone)) {
-    throw new Error(`Session for ${phone} is already active.`);
-  }
-
-  if (sessions.size >= MAX_SESSIONS) {
-    throw new Error(`Maximum sessions reached (${MAX_SESSIONS}). Remove a session first.`);
-  }
 
   // Every new pairing/reconnect gets a new generation. A delayed reconnect
   // from an older generation must never be allowed to recreate an unpaired
@@ -2322,6 +2431,7 @@ export async function createSession(phone, {
   sessionLogger.warn  = (obj, ...a) => { _checkMac(obj); return _origWarn(obj, ...a); };
   sessionLogger.error = (obj, ...a) => { _checkMac(obj); return _origError(obj, ...a); };
 
+  if (sessionGeneration.get(phone) !== generation) throw new Error('Session start was cancelled.');
   const sock = makeWASocket({
     version,
     logger: sessionLogger,
@@ -2379,6 +2489,7 @@ export async function createSession(phone, {
       entry.status  = 'connected';
       entry.jid     = sock.user?.id || '';
       entry.retries = 0;
+      if (entry._pairingExpiry) clearTimeout(entry._pairingExpiry);
       reconnecting.delete(phone);
       connectTimes.set(phone, Date.now());
       console.log(`✅ [${phone}] Connected as ${entry.jid}`);
@@ -2636,14 +2747,23 @@ export async function createSession(phone, {
   if (!sock.authState.creds.registered) {
     entry.status = 'waiting_code';
     await new Promise(r => setTimeout(r, 3000));
+    if (sessions.get(phone) !== entry || sessionGeneration.get(phone) !== generation) return;
     try {
       const raw  = await sock.requestPairingCode(phone);
+      if (sessions.get(phone) !== entry || sessionGeneration.get(phone) !== generation) return;
       const code = raw.match(/.{1,4}/g)?.join('-') ?? raw;
-      console.log(`🔑 [${phone}] Pairing code: ${code}`);
+      console.log(`🔑 [${phone}] Pairing code generated; delivering privately`);
       onPairingCode(code);
+      entry._pairingExpiry = setTimeout(() => {
+        if (sessions.get(phone) !== entry || entry.status === 'connected' ||
+            sock.authState.creds.registered) return;
+        _teardownSocket(phone);
+        onDisconnected(phone, 'pairing_expired');
+      }, 3 * 60_000);
+      if (entry._pairingExpiry.unref) entry._pairingExpiry.unref();
     } catch (err) {
-      console.error(`❌ [${phone}] Pairing code error: ${err.message}`);
-      sessions.delete(phone);
+      console.error(`❌ [${phone}] Pairing code request failed`);
+      _teardownSocket(phone);
       onError(err);
       return;
     }
