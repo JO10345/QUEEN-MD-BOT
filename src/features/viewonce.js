@@ -9,52 +9,85 @@
 import {
   downloadMediaMessage,
   downloadContentFromMessage,
+  proto,
 } from '@whiskeysockets/baileys';
-import { getState, setState } from './state.js';
+import { getState, setState, getSessionId } from './state.js';
+import { unwrapMessage, messageContext, jidIdentity } from './chatbot.js';
 
 export function isViewOnceEnabled() { return getState('viewonce', false); }
 export function setViewOnce(v)      { setState('viewonce', v); }
 
 const silentLogger = {
   info: () => {}, error: () => {}, warn: () => {}, debug: () => {},
+  trace: () => {},
   child: () => silentLogger,
 };
+// Keep only original encrypted-media metadata, not downloaded photos/voices.
+// Quoted copies often omit mediaKey/directPath. Never share these across accounts.
+const originals = new Map();
+const CACHE_TTL = 60 * 60 * 1000;
+const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
+const scopeFor = sock => getSessionId() || jidIdentity(sock.user?.id || sock.user?.lid);
+const cacheKey = (scope, chat, id) => JSON.stringify([scope, jidIdentity(chat), id]);
 
-/**
- * Download media from a message object using the most reliable method.
- * Tries downloadContentFromMessage first (stream), falls back to downloadMediaMessage.
- *
- * FIX: sock is now passed so that sock.updateMediaMessage can be used as
- * reuploadRequest. Without this, media with expired CDN URLs returns null
- * silently — which is why view-once re-send and !vv appeared to do nothing.
- */
 async function downloadMedia(sock, key, mediaMessageObj, mediaType) {
-  // Method 1: downloadContentFromMessage (most reliable for viewonce)
+  // Restore Buffer/Long protobuf types when context came through a JSON layer.
+  const fields = { ...mediaMessageObj };
+  for (const name of ['mediaKey', 'fileSha256', 'fileEncSha256', 'jpegThumbnail', 'waveform']) {
+    if (fields[name]?.type === 'Buffer' && Array.isArray(fields[name].data)) {
+      fields[name] = Buffer.from(fields[name].data);
+    }
+  }
+  let message;
+  try { message = proto.Message.fromObject({ [`${mediaType}Message`]: fields }); }
+  catch { return null; }
+  const original = { key: { ...key }, message };
+  let refreshed = false;
+  const context = typeof sock.updateMediaMessage === 'function' ? {
+    logger: silentLogger,
+    reuploadRequest: async candidate => {
+      refreshed = true;
+      return sock.updateMediaMessage(candidate);
+    },
+  } : undefined;
+  const download = candidate => typeof sock.downloadMediaMessage === 'function'
+    ? sock.downloadMediaMessage(candidate, 'buffer', {}, context)
+    : downloadMediaMessage(candidate, 'buffer', {}, context);
+  const valid = buffer => Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_MEDIA_BYTES;
+  const streamDownload = async candidate => {
+    const media = unwrapMessage(candidate.message)?.[`${mediaType}Message`];
+    if (!media?.mediaKey || (!media.directPath && !media.url)) return null;
+    const stream = await downloadContentFromMessage(media, mediaType);
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of stream) {
+      length += chunk.length;
+      if (length > MAX_MEDIA_BYTES) throw new Error('Media exceeds size limit');
+      chunks.push(chunk);
+    }
+    // Consume the complete stream before forwarding: Baileys validates its MAC.
+    const buffer = Buffer.concat(chunks);
+    return valid(buffer) ? buffer : null;
+  };
   try {
-    const stream  = await downloadContentFromMessage(mediaMessageObj, mediaType);
-    const chunks  = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    const buf = Buffer.concat(chunks);
-    if (buf.length > 0) return buf;
+    const buffer = await download(original);
+    if (valid(buffer)) return buffer;
   } catch {}
-
-  // Method 2: downloadMediaMessage with reuploadRequest so expired CDN URLs
-  // are refreshed automatically instead of silently failing.
+  // Some valid messages have only directPath; the high-level helper requires
+  // url and rejects them before reaching its downloader.
   try {
-    const buf = await downloadMediaMessage(
-      { key, message: { [`${mediaType}Message`]: mediaMessageObj } },
-      'buffer',
-      {},
-      {
-        logger: silentLogger,
-        ...(typeof sock.updateMediaMessage === 'function'
-          ? { reuploadRequest: sock.updateMediaMessage.bind(sock) }
-          : {}),
-      },
-    );
-    if (buf && buf.length > 0) return buf;
+    const buffer = await streamDownload(original);
+    if (buffer) return buffer;
   } catch {}
-
+  if (context && !refreshed) {
+    try {
+      const updated = await context.reuploadRequest(original);
+      const candidate = updated?.message ? updated : original;
+      const buffer = await streamDownload(candidate);
+      if (buffer) return buffer;
+    } catch {}
+  }
+  console.warn(`[ViewOnce] ${mediaType} download unavailable; original metadata or sender re-upload is required.`);
   return null;
 }
 
@@ -65,32 +98,67 @@ async function downloadMedia(sock, key, mediaMessageObj, mediaType) {
  * quoted-message context, leaving just imageMessage/videoMessage directly.
  * We accept that too so !vv still works when the wrapper is absent.
  */
-function extractVoMsg(msgObj) {
+function extractVoMsg(msgObj, allowUnwrapped = false) {
   if (!msgObj) return null;
-  // Unwrap ephemeral / document-with-caption
-  const outer =
-    msgObj.ephemeralMessage?.message ||
-    msgObj.documentWithCaptionMessage?.message ||
-    msgObj;
+  let current = msgObj;
+  let viewOnce = false;
+  for (let depth = 0; depth < 12; depth++) {
+    const wrapped = current.viewOnceMessage?.message || current.viewOnceMessageV2?.message ||
+      current.viewOnceMessageV2Extension?.message;
+    if (wrapped) { viewOnce = true; current = wrapped; continue; }
+    const inner = current.ephemeralMessage?.message || current.documentWithCaptionMessage?.message ||
+      current.editedMessage?.message;
+    if (!inner) break;
+    current = inner;
+  }
+  const media = current.imageMessage || current.videoMessage || current.audioMessage;
+  if (media && (allowUnwrapped || viewOnce || media.viewOnce === true)) return current;
+  return null;
+}
 
-  // Standard view-once wrappers (try these first)
-  const wrapped =
-    outer.viewOnceMessage?.message            ||
-    outer.viewOnceMessageV2?.message          ||
-    outer.viewOnceMessageV2Extension?.message;
-  if (wrapped) return wrapped;
+function pruneOriginals() {
+  const cutoff = Date.now() - CACHE_TTL;
+  for (const [key, entry] of originals) if (entry.at < cutoff) originals.delete(key);
+}
 
-  // Fallback: newer WA strips the wrapper in quoted context but leaves the
-  // imageMessage/videoMessage intact.  Return outer as-is — the caller
-  // checks the media fields so it works even if WA strips the wrapper.
-  if (outer.imageMessage || outer.videoMessage || outer.audioMessage) return outer;
+export function cacheViewOnceMessage(sock, msg) {
+  const message = extractVoMsg(msg?.message);
+  const scope = scopeFor(sock);
+  if (!message || !scope || !msg?.key?.id || !msg.key.remoteJid) return;
+  pruneOriginals();
+  const type = message.imageMessage ? 'image' : message.videoMessage ? 'video' : 'audio';
+  const media = { ...message[`${type}Message`] };
+  delete media.contextInfo;
+  const senderIds = msg.key.fromMe
+    ? [sock.user?.id, sock.user?.lid, sock.user?.phoneNumber, `${scope}@s.whatsapp.net`]
+    : [msg.key.participant, msg.key.participantAlt,
+      !msg.key.remoteJid.endsWith('@g.us') ? msg.key.remoteJid : '',
+      !msg.key.remoteJid.endsWith('@g.us') ? msg.key.remoteJidAlt : ''];
+  const entry = { scope, at: Date.now(), key: { ...msg.key },
+    message: { [`${type}Message`]: media }, authors: new Set(senderIds.filter(Boolean).map(jidIdentity)) };
+  for (const jid of [msg.key.remoteJid, msg.key.remoteJidAlt].filter(Boolean)) {
+    const key = cacheKey(scope, jid, msg.key.id);
+    if (!originals.has(key)) originals.set(key, entry);
+  }
+  const ownKeys = [...originals].filter(([, item]) => item.scope === scope).map(([key]) => key);
+  while (ownKeys.length > 64) originals.delete(ownKeys.shift());
+  while (originals.size > 512) originals.delete(originals.keys().next().value);
+}
 
+function findOriginal(sock, msg, ctx) {
+  pruneOriginals();
+  for (const jid of [msg.key?.remoteJid, msg.key?.remoteJidAlt].filter(Boolean)) {
+    const entry = originals.get(cacheKey(scopeFor(sock), jid, ctx.stanzaId));
+    const authors = [ctx.participant, ctx.participantAlt].filter(Boolean).map(jidIdentity);
+    if (entry && (!authors.length || authors.some(author => entry.authors.has(author)))) return entry;
+  }
   return null;
 }
 
 // ── Auto-capture (fires on every incoming message) ────────────────────────────
 
 export async function handleViewOnce(sock, msg) {
+  cacheViewOnceMessage(sock, msg);
   if (!isViewOnceEnabled()) return false;
 
   const m = msg?.message;
@@ -127,7 +195,7 @@ export async function handleViewOnce(sock, msg) {
     } else {
       await sock.sendMessage(jid, {
         audio: buffer,
-        mimetype: mediaMsg.mimetype || 'audio/mp4',
+        mimetype: mediaMsg.mimetype || (mediaMsg.ptt ? 'audio/ogg; codecs=opus' : 'audio/mp4'),
         ptt: Boolean(mediaMsg.ptt),
       });
       await sock.sendMessage(jid, { text: caption, mentions: [sender] });
@@ -144,32 +212,33 @@ export async function handleVvCommand(sock, msg) {
   const jid = msg.key?.remoteJid;
 
   // Get context info from the quoted/replied message
-  const ctx =
-    msg.message?.extendedTextMessage?.contextInfo ||
-    msg.message?.imageMessage?.contextInfo        ||
-    msg.message?.videoMessage?.contextInfo        ||
-    null;
+  const ctx = messageContext(msg.message);
 
-  if (!ctx?.quotedMessage || !ctx?.stanzaId) {
+  if (!ctx?.stanzaId) {
     return sock.sendMessage(jid, {
       text: `❌ *Reply to a view once photo, video, or voice note* with *!vv* to reveal it.`,
     }, { quoted: msg });
   }
 
-  const quoted    = ctx.quotedMessage;
-  const quotedKey = {
+  const saved = findOriginal(sock, msg, ctx);
+  const quoted = saved?.message || ctx.quotedMessage;
+  const author = ctx.participant || (!jid?.endsWith('@g.us') ? jid : '');
+  const ownIds = [sock.user?.id, sock.user?.lid, sock.user?.phoneNumber, `${scopeFor(sock)}@s.whatsapp.net`]
+    .filter(Boolean).map(jidIdentity);
+  const quotedKey = saved?.key || {
     remoteJid:   jid,
     id:          ctx.stanzaId,
-    participant: ctx.participant || undefined,
-    fromMe:      false,
+    ...(jid?.endsWith('@g.us') && ctx.participant ? { participant: ctx.participant } : {}),
+    ...(ctx.participantAlt ? { participantAlt: ctx.participantAlt } : {}),
+    fromMe:      ownIds.includes(jidIdentity(author)),
   };
 
   // Try to find the view-once inner message
-  const voMsg = extractVoMsg(quoted);
+  const voMsg = extractVoMsg(quoted, true);
 
   if (!voMsg) {
     return sock.sendMessage(jid, {
-      text: `❌ The replied message is not a view once photo, video, or voice note.`,
+      text: `❌ No downloadable photo, video, or voice note was found. Keep the bot online when the original arrives, then reply to that message with !vv.`,
     }, { quoted: msg });
   }
 
@@ -190,28 +259,29 @@ export async function handleVvCommand(sock, msg) {
 
   if (!buffer || buffer.length === 0) {
     return sock.sendMessage(jid, {
-      text: `❌ *Could not download the media.*\nIt may have expired or been deleted.`,
+      text: `❌ *WhatsApp did not provide downloadable media.*\nKeep the bot online when a new view-once message arrives, then reply with !vv. Already-consumed or expired media that WhatsApp no longer supplies cannot be recovered.`,
     }, { quoted: msg });
   }
 
-  const senderNum = (ctx.participant || ctx.remoteJid || '').split('@')[0].split(':')[0];
-  const label     = `👁️ *View Once revealed* — from @${senderNum}`;
+  const senderJid = saved?.key?.participant || (saved?.key?.fromMe ? sock.user?.id : author);
+  const senderNum = (senderJid || '').split('@')[0].split(':')[0];
+  const label     = `👁️ *View Once revealed*${senderNum ? ` — from @${senderNum}` : ''}`;
   const caption   = mediaMsg.caption ? `${label}\n${mediaMsg.caption}` : label;
 
   try {
     if (imgMsg) {
-      await sock.sendMessage(jid, { image: buffer, caption, mentions: ctx.participant ? [ctx.participant] : [] });
+      await sock.sendMessage(jid, { image: buffer, caption, mentions: senderJid ? [senderJid] : [] });
     } else if (vidMsg) {
-      await sock.sendMessage(jid, { video: buffer, caption, mentions: ctx.participant ? [ctx.participant] : [] });
+      await sock.sendMessage(jid, { video: buffer, caption, mentions: senderJid ? [senderJid] : [] });
     } else {
       await sock.sendMessage(jid, {
         audio: buffer,
-        mimetype: mediaMsg.mimetype || 'audio/mp4',
+        mimetype: mediaMsg.mimetype || (mediaMsg.ptt ? 'audio/ogg; codecs=opus' : 'audio/mp4'),
         ptt: Boolean(mediaMsg.ptt),
       }, { quoted: msg });
       await sock.sendMessage(jid, {
         text: caption,
-        mentions: ctx.participant ? [ctx.participant] : [],
+        mentions: senderJid ? [senderJid] : [],
       }, { quoted: msg });
     }
   } catch (err) {
