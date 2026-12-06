@@ -152,7 +152,7 @@ import { handleApkSearch, handleApkDownload }      from './features/apk.js';
 import { handleTextImg }                           from './features/textimg.js';
 import { handleLyrics }                            from './features/lyrics.js';
 import {
-  isViewOnceEnabled, setViewOnce, handleViewOnce, handleVvCommand,
+  isViewOnceEnabled, setViewOnce, handleViewOnce, handleVvCommand, cacheViewOnceMessage,
 } from './features/viewonce.js';
 import {
   isAntiDeleteEnabled, setAntiDelete,
@@ -669,12 +669,8 @@ function getBody(msg) {
 }
 
 // ── Session-owner / admin detection ──────────────────────────────────────────
-// Owner = any of:
-//   1. fromMe=true   — message sent by the bot's own device
-//   2. sender digits match the connected session's phone (sock.user.id)
-//   3. sender digits match OWNER_NUMBER env var
-// This triple-check survives different Baileys JID formats and lets the
-// person who paired the bot use owner commands from groups too.
+// Account controls belong only to the paired identity. OWNER_NUMBER is contact
+// metadata, not authority to toggle every other account that sees its messages.
 
 function phoneDigits(raw) {
   // In v7, the primary JID can be an @lid identifier, not a phone number.
@@ -695,7 +691,7 @@ function normalizedJid(raw) {
     : raw.split(':')[0];
 }
 
-function isConnectedUser(sock, sender, fromMe) {
+function isConnectedUser(sock, sender, fromMe, sessionPhone = '') {
   if (fromMe) return true;
 
   const senderValues = (Array.isArray(sender) ? sender : [sender]).filter(Boolean);
@@ -703,6 +699,7 @@ function isConnectedUser(sock, sender, fromMe) {
     sock.user?.id,
     sock.user?.lid,
     sock.user?.phoneNumber,
+    sessionPhone ? `${phoneDigits(sessionPhone)}@s.whatsapp.net` : '',
   ].filter(Boolean);
   const ownJids = new Set(ownValues.map(normalizedJid));
   if (senderValues.some(id => ownJids.has(normalizedJid(id)))) return true;
@@ -712,17 +709,8 @@ function isConnectedUser(sock, sender, fromMe) {
   if (!senderIds.length) return false;
 
   const sessionIds = ownValues.map(phoneDigits).filter(digits => digits.length >= 9);
-  const ownerDigits = phoneDigits(OWNER_NUMBER);
-  const trustedIds = [...sessionIds, ...(ownerDigits.length >= 9 ? [ownerDigits] : [])];
-
-  // Compare the last nine digits to tolerate country-code formatting, but only
-  // after the sender was identified as a phone-number JID (never an @lid).
-  for (const senderDigits of senderIds) {
-    for (const trustedDigits of trustedIds) {
-      if (senderDigits.slice(-9) === trustedDigits.slice(-9)) return true;
-    }
-  }
-  return false;
+  // Exact international numbers only: a matching suffix is not an identity.
+  return senderIds.some(digits => sessionIds.includes(digits));
 }
 
 const SMALL_CAPS = {
@@ -979,13 +967,6 @@ function buildHelpText(category, botIsPublic = true, sessionId = '') {
 // ── Command Handler ────────────────────────────────────────────────────────────
 
 async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, sessionPhoneOverride = '') {
-  // Determine if this is the session owner (connected/paired user)
-  const admin = isConnectedUser(sock, [
-    sender,
-    msg.key?.participantAlt,
-    msg.key?.remoteJidAlt,
-  ], fromMe);
-
   // Derive the phone number for this session so mode is per-session isolated
   const sessionPhone = sessionPhoneOverride ||
     sock.user?.phoneNumber?.split(':')[0].split('@')[0] ||
@@ -993,6 +974,23 @@ async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, 
     sock.user?.lid?.split(':')[0].split('@')[0] ||
     '';
   const botIsPublic  = isBotPublic(sessionPhone);
+  // In groups, only participant fields identify the author. remoteJidAlt may
+  // identify the chat, and must never grant that chat's owner permissions.
+  const authorIds = [sender, jid.endsWith('@g.us')
+    ? msg.key?.participantAlt : msg.key?.remoteJidAlt].filter(Boolean);
+  const admin = isConnectedUser(sock, authorIds, fromMe, sessionPhone);
+  const adminOnly = ['public','private','botpublic','botmode',
+    'autoreact','chatbot','autotyping','autotype','autostatus',
+    'antilink','nolink','setppbot','setbio','update','upgrade',
+    'viewonce','vo','antidelete','ad','warn','resetwarn','clearwarn','antichannel','welcome'];
+  if (!admin && adminOnly.includes(cmd)) {
+    // A paired account's outgoing command also arrives as an incoming message
+    // at other paired accounts in the chat. They must not act or echo a reply.
+    const pairedPeer = Array.from(sessions.values()).some(session =>
+      session.phone !== sessionPhone &&
+      isConnectedUser(session.sock, authorIds, false, session.phone));
+    if (pairedPeer) return;
+  }
 
   // ── Public/Private gate ────────────────────────────────────────────────────
   // These commands always work regardless of mode.
@@ -1008,10 +1006,6 @@ async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, 
 
   // ── Admin-only gate (connected/paired user) ────────────────────────────────
   // These commands are only for the person who paired this number.
-  const adminOnly = ['public','private','botpublic','botmode',
-                     'autoreact','chatbot','autotyping','autotype','autostatus',
-                     'antilink','nolink','setppbot','setbio','update','upgrade',
-                     'viewonce','vo','antidelete','ad','warn','resetwarn','clearwarn','antichannel','welcome'];
   if (adminOnly.includes(cmd) && !admin) {
     await sock.sendMessage(jid, {
       text: `🚫 *This command is for the bot owner only.*`,
@@ -2000,6 +1994,9 @@ function attachMessageHandler(
           }
         }
 
+        // Preserve bounded original view-once metadata even when auto-forward
+        // is off, so !vv need not depend on the stripped quoted copy.
+        cacheViewOnceMessage(sock, msg);
         // Cache messages for anti-delete ONLY when the feature is enabled.
         // Eager media downloads (images, audio) are skipped when off, saving
         // significant RAM on low-memory servers.
