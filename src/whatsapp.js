@@ -18,7 +18,8 @@
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  DEFAULT_CONNECTION_CONFIG,
   makeCacheableSignalKeyStore,
   isJidBroadcast,
   isJidStatusBroadcast,
@@ -40,6 +41,7 @@ import {
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import axios from 'axios';
+import { getState, setState, runWithSession, initializeSessionState } from './features/state.js';
 
 import { handleMusic }              from './features/music.js';
 import {
@@ -170,15 +172,14 @@ export const MAX_SESSIONS = parseInt(process.env.MAX_SESSIONS || '15');
 
 // Per-session public/private mode — keyed by phone so each paired number
 // controls its own mode independently without affecting other sessions.
-let _defaultPublic = process.env.BOT_PUBLIC !== 'false';
-const _sessionPublic = new Map(); // phone → boolean
+let _defaultPublic = getState('pairing_public', process.env.BOT_PUBLIC !== 'false', '');
 
 // Global BOT_PUBLIC flag — exported for telegramBot.js compatibility.
 // Reflects the current default; updated by setBotPublic(val).
 export let BOT_PUBLIC = _defaultPublic;
 
 export function isBotPublic(phone) {
-  return _sessionPublic.has(phone) ? _sessionPublic.get(phone) : _defaultPublic;
+  return getState('bot_public', _defaultPublic, phone);
 }
 
 /**
@@ -191,10 +192,10 @@ export function setBotPublic(phoneOrVal, val) {
     // Global toggle — update default and exported flag
     BOT_PUBLIC = Boolean(phoneOrVal);
     _defaultPublic = BOT_PUBLIC;
-    _sessionPublic.clear(); // reset per-session overrides so global takes effect
+    setState('pairing_public', BOT_PUBLIC, '');
   } else {
     // Per-session toggle
-    _sessionPublic.set(phoneOrVal, Boolean(val));
+    setState('bot_public', Boolean(val), phoneOrVal);
   }
 }
 
@@ -243,38 +244,59 @@ if (!existsSync(BACKUP_BASE)) mkdirSync(BACKUP_BASE, { recursive: true });
 const logger = pino({ level: 'silent' });
 
 // ── Baileys WA-Web version ─────────────────────────────────────────────────────
-// Fetch WhatsApp's current Web version once per process. Set WA_WEB_VERSION to
-// override it if WhatsApp's version endpoint is temporarily unavailable.
+// The Baileys package version and WhatsApp Web revision are different things.
+// Read the live revision from WhatsApp, not the obsolete GitHub Defaults path.
+const WA_VERSION_TTL_MS = 30 * 60 * 1000;
 let _baileysVersionCache = null;
-async function getBaileysVersion() {
-  if (_baileysVersionCache) return _baileysVersionCache;
-  const configured = (process.env.WA_WEB_VERSION || '').split(',')
-    .map(v => Number(v.trim()));
-  if (configured.length === 3 && configured.every(v => Number.isInteger(v) && v > 0)) {
-    _baileysVersionCache = configured;
-    console.log(`📡 [Baileys] Using configured WhatsApp Web v${configured.join('.')}`);
-    return _baileysVersionCache;
+let _baileysVersionFetchedAt = 0;
+let _baileysVersionPending = null;
+const rejectedVersionOverrides = new Set();
+function validWebVersion(version) {
+  return Array.isArray(version) && version.length === 3 &&
+    version.every(value => Number.isSafeInteger(value) && value > 0);
+}
+function invalidateWebVersion(version) {
+  rejectedVersionOverrides.add(version.join('.'));
+  if (_baileysVersionCache?.join('.') === version.join('.')) {
+    _baileysVersionCache = null;
+    _baileysVersionFetchedAt = 0;
   }
+}
+async function getBaileysVersion() {
+  const configured = (process.env.WA_WEB_VERSION || '').split(/[.,]/)
+    .map(v => Number(v.trim()));
+  if (validWebVersion(configured) && !rejectedVersionOverrides.has(configured.join('.'))) {
+    console.log(`📡 [Baileys] Using configured WhatsApp Web v${configured.join('.')}`);
+    return configured;
+  }
+  if (_baileysVersionCache && Date.now() - _baileysVersionFetchedAt < WA_VERSION_TTL_MS) {
+    return [..._baileysVersionCache];
+  }
+  if (_baileysVersionPending) return _baileysVersionPending;
 
+  _baileysVersionPending = (async () => {
+    try {
+      const latest = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) });
+      if (!latest?.isLatest || latest.error || !validWebVersion(latest.version)) {
+        throw new Error('Live WhatsApp revision is unavailable');
+      }
+      _baileysVersionCache = [...latest.version];
+      _baileysVersionFetchedAt = Date.now();
+      console.log(`📡 [Baileys] Using live WhatsApp Web v${latest.version.join('.')}`);
+      return [...latest.version];
+    } catch {
+      // Never permanently cache a lookup failure or hard-code an old revision.
+      const fallback = _baileysVersionCache || DEFAULT_CONNECTION_CONFIG.version;
+      console.warn(`⚠️  [Baileys] Live Web version lookup failed; temporarily using ${
+        _baileysVersionCache ? 'last fetched' : 'installed library default'
+      } Web v${fallback.join('.')}. The next connection will retry the lookup.`);
+      return [...fallback];
+    }
+  })();
   try {
-    const latest = await fetchLatestBaileysVersion();
-    const version = latest?.version;
-    if (!Array.isArray(version) || version.length !== 3 ||
-        !version.every(v => Number.isInteger(v) && v > 0)) {
-      throw new Error('Baileys returned an invalid WhatsApp Web version');
-    }
-    if (latest.error) {
-      console.warn(`⚠️  [Baileys] Version lookup failed; using the version bundled with Baileys v${version.join('.')}: ${latest.error?.message || latest.error}`);
-    } else {
-      console.log(`📡 [Baileys] Using current WhatsApp Web v${version.join('.')}`);
-    }
-    _baileysVersionCache = [...version];
-    return _baileysVersionCache;
-  } catch (err) {
-    const fallback = [2, 3000, 1040735178];
-    console.warn(`⚠️  [Baileys] Could not fetch the current WhatsApp Web version (${err?.message}); using fallback v${fallback.join('.')}. Set WA_WEB_VERSION to override it.`);
-    _baileysVersionCache = fallback;
-    return _baileysVersionCache;
+    return await _baileysVersionPending;
+  } finally {
+    _baileysVersionPending = null;
   }
 }
 
@@ -429,6 +451,7 @@ export function configureSessionPersistence({ onSaveSession, onRemoveSession }) 
   sessionPersistence = { onSaveSession, onRemoveSession };
 }
 const retryCount    = new Map();   // phone → retry attempts (survives session recreation)
+const versionFailures = new Map(); // consecutive 405s; never discard auth for these
 const reconnecting  = new Set();   // phones currently in reconnect delay (prevents duplicates)
 const reconnectTimers = new Map(); // phone → delayed reconnect timer
 const connectTimes  = new Map();   // phone → timestamp of last successful open (rapid-disconnect detection)
@@ -502,6 +525,7 @@ export function getSessions() {
     jid:       s.jid || '—',
     createdAt: s.createdAt,
     retries:   s.retries,
+    lastDisconnectCode: s.lastDisconnectCode,
   }));
 }
 
@@ -529,6 +553,7 @@ function clearSessionRuntime(phone) {
   reconnectTimers.delete(phone);
   reconnecting.delete(phone);
   retryCount.delete(phone);
+  versionFailures.delete(phone);
   connectTimes.delete(phone);
   badMacCount.delete(phone);
   intentionalStop.delete(phone);
@@ -544,6 +569,7 @@ function _teardownSocket(phone) {
   reconnectTimers.delete(phone);
   reconnecting.delete(phone);
   retryCount.delete(phone);
+  versionFailures.delete(phone);
   connectTimes.delete(phone);
   badMacCount.delete(phone);
   if (!s) {
@@ -983,9 +1009,9 @@ async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, 
   // ── Admin-only gate (connected/paired user) ────────────────────────────────
   // These commands are only for the person who paired this number.
   const adminOnly = ['public','private','botpublic','botmode',
-                     'autoreact','chatbot','autotyping','autostatus',
+                     'autoreact','chatbot','autotyping','autotype','autostatus',
                      'antilink','nolink','setppbot','setbio','update','upgrade',
-                     'viewonce','antidelete','warn','resetwarn','antichannel','welcome'];
+                     'viewonce','vo','antidelete','ad','warn','resetwarn','clearwarn','antichannel','welcome'];
   if (adminOnly.includes(cmd) && !admin) {
     await sock.sendMessage(jid, {
       text: `🚫 *This command is for the bot owner only.*`,
@@ -1699,6 +1725,8 @@ function attachMessageHandler(
   phone = '',
   authDir = '',
 ) {
+  const onSession = (event, handler) =>
+    sock.ev.on(event, (...args) => runWithSession(phone, handler, ...args));
   // Use the module-level persistent seen map so message IDs survive reconnects.
   // This prevents old commands from firing again after a reconnect without
   // blocking genuine new messages that arrived while the bot was offline.
@@ -1804,8 +1832,8 @@ function attachMessageHandler(
     }
   };
 
-  sock.ev.on('contacts.upsert', cacheContactList);
-  sock.ev.on('contacts.update', cacheContactList);
+  onSession('contacts.upsert', cacheContactList);
+  onSession('contacts.update', cacheContactList);
 
   // Baileys has emitted remote deletes through more than one event path over
   // time: messages.delete, a protocolMessage(REVOKE) in messages.upsert, and a
@@ -1867,7 +1895,7 @@ function attachMessageHandler(
    */
   const jidToPhone = (jid) => `+${jid.split(':')[0].split('@')[0]}`;
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  onSession('messages.upsert', async ({ messages, type }) => {
     const incoming = messages || [];
     // Process live incoming messages plus status updates included in history
     // sync. Statuses must be handled before the normal decrypted-message checks
@@ -2071,7 +2099,7 @@ function attachMessageHandler(
   });
 
   // ── Group welcome / farewell ──────────────────────────────────────────────
-  sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
+  onSession('group-participants.update', async ({ id, participants, action }) => {
     if (action === 'add' || action === 'remove') {
       try {
         await handleGroupWelcome(sock, id, participants, action, getContactName);
@@ -2083,7 +2111,7 @@ function attachMessageHandler(
   });
 
   // ── Group participant promote / demote notifications ─────────────────────
-  sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
+  onSession('group-participants.update', async ({ id, participants, action }) => {
     if (action !== 'promote' && action !== 'demote') return;
     try {
       // Build the mention JID list
@@ -2134,7 +2162,7 @@ function attachMessageHandler(
   });
 
   // ── Anti-Delete: recover messages when someone deletes them ─────────────
-  sock.ev.on('messages.delete', (item) => {
+  onSession('messages.delete', (item) => {
     const keys = Array.isArray(item)
       ? item
       : Array.isArray(item?.keys)
@@ -2145,7 +2173,7 @@ function attachMessageHandler(
     recoverDeleted(keys);
   });
 
-  sock.ev.on('messages.update', (updates) => {
+  onSession('messages.update', (updates) => {
     const items = Array.isArray(updates) ? updates : updates ? [updates] : [];
     for (const update of items) {
       const protocol = update?.update?.message?.protocolMessage ||
@@ -2176,7 +2204,7 @@ async function sendWelcomeMessage(sock, phone) {
       `  • Send *${PREFIX}help* — see all commands\n` +
       `  • Send *${PREFIX}ping* — check if bot is alive\n` +
       `  • Send *${PREFIX}ai hello* — chat with AI\n\n` +
-      `🔐 *Mode:* ${BOT_PUBLIC ? '🌍 Public (all commands open)' : '🔒 Private (restricted)'}\n\n` +
+      `🔐 *Mode:* ${isBotPublic(phone) ? '🌍 Public (all commands open)' : '🔒 Private (restricted)'}\n\n` +
       `_♡ Powered by ${BOT_NAME}_`;
 
     if (botImageUrl) {
@@ -2254,6 +2282,9 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
         return notify(`✅ *+${phone} is connected!*\nIt now appears in Telegram */sessions* alongside Telegram-paired sessions.\nSend *${PREFIX}help* from the linked account to see commands.`);
       },
       onDisconnected: (number, reason) => {
+        if (reason === 'version_rejected') {
+          return notify('⚠️ WhatsApp keeps rejecting the Web version (405). Automatic retries are paused; saved credentials were kept. Check access to web.whatsapp.com and restart the bot. Do not delete your session.');
+        }
         if (['logged_out', 'forbidden'].includes(reason)) {
           try { sessionPersistence.onRemoveSession(number); }
           catch { console.error('[WhatsApp pair] Could not remove saved session'); }
@@ -2281,7 +2312,9 @@ export async function createSession(phone, callbacks = {}) {
   if (getSessionCount() >= MAX_SESSIONS) throw new Error('Maximum sessions reached. Remove a session first.');
   startingSessions.set(phone, Date.now());
   try {
-    return await openSession(phone, callbacks);
+    initializeSessionState(phone);
+    if (getState('bot_public', null, phone) === null) setState('bot_public', _defaultPublic, phone);
+    return await runWithSession(phone, () => openSession(phone, callbacks));
   } finally {
     startingSessions.delete(phone);
   }
@@ -2481,14 +2514,19 @@ async function openSession(phone, {
   // session connected (prevents replaying old commands on reconnect).
   const connectTime = { value: Date.now() };
 
-  sock.ev.on('creds.update', saveCreds);
+  const onSession = (event, handler) =>
+    sock.ev.on(event, (...args) => runWithSession(phone, handler, ...args));
+  onSession('creds.update', saveCreds);
 
-  sock.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
+  onSession('connection.update', async ({ connection, lastDisconnect }) => {
+    if (sessions.get(phone) !== entry || sessionGeneration.get(phone) !== generation) return;
     if (connection === 'open') {
       connectTime.value = Date.now(); // stamp the exact moment WA says "open"
       entry.status  = 'connected';
       entry.jid     = sock.user?.id || '';
       entry.retries = 0;
+      entry.lastDisconnectCode = undefined;
+      versionFailures.delete(phone);
       if (entry._pairingExpiry) clearTimeout(entry._pairingExpiry);
       reconnecting.delete(phone);
       connectTimes.set(phone, Date.now());
@@ -2547,6 +2585,7 @@ async function openSession(phone, {
       const forbidden  = statusCode === 403;
 
       entry.status = 'disconnected';
+      entry.lastDisconnectCode = statusCode;
       if (entry._watchdog)         { clearInterval(entry._watchdog); entry._watchdog = null; }
       if (entry._proactiveRefresh) { clearTimeout(entry._proactiveRefresh); entry._proactiveRefresh = null; }
       if (entry._snapshotInterval) { clearInterval(entry._snapshotInterval); entry._snapshotInterval = null; }
@@ -2587,15 +2626,6 @@ async function openSession(phone, {
         clearSessionRuntime(phone);
         welcomedPhones.delete(phone);
         onDisconnected(phone, 'forbidden');
-      } else if (statusCode === 405 && !sock.authState.creds.registered) {
-        // A 405 before registration is a handshake rejection, not a normal
-        // disconnect. Stop cleanly so the user can begin one fresh pairing.
-        console.warn(`🔴 [${phone}] WhatsApp rejected the unregistered pairing handshake (405); stopping without another code.`);
-        try { rmSync(authDir, { recursive: true, force: true }); } catch {}
-        sessions.delete(phone);
-        reconnecting.delete(phone);
-        retryCount.delete(phone);
-        onDisconnected(phone, 'pairing_failed');
       } else {
         // Temporary disconnect — reconnect with increasing backoff
         if (reconnecting.has(phone)) return; // already scheduled, skip duplicate
@@ -2603,6 +2633,28 @@ async function openSession(phone, {
 
         const attempts = (retryCount.get(phone) || 0) + 1;
         retryCount.set(phone, attempts);
+        entry.retries = attempts;
+        const versionRejected = statusCode === 405;
+        let rejectedAttempts = 0;
+        if (versionRejected) {
+          // A protocol-version rejection is not proof that login keys expired.
+          // Refresh the revision before reconnecting; leave all auth untouched.
+          invalidateWebVersion(version);
+          rejectedAttempts = (versionFailures.get(phone) || 0) + 1;
+          versionFailures.set(phone, rejectedAttempts);
+          if (rejectedAttempts > 3) {
+            clearSessionRuntime(phone);
+            entry.status = 'version_rejected';
+            if (entry._pairingExpiry) clearTimeout(entry._pairingExpiry);
+            try { sock.ev.removeAllListeners(); } catch {}
+            try { sock.end(new Error('Web version rejected')); } catch {}
+            logDisconnect(phone, 405, 'Web version rejected; retries paused, credentials preserved');
+            console.warn(`🔴 [${phone}] Repeated 405 handshake rejection — paused automatic retries; auth preserved. Check Web version lookup/network and restart or /reconnect.`);
+            onDisconnected(phone, 'version_rejected');
+            return;
+          }
+          console.warn(`⚠️  [${phone}] Web v${version.join('.')} rejected (405); refreshing the live revision before retry.`);
+        }
 
         // Detect rapid disconnect: if we were only connected < 10s, use aggressive backoff
         const lastConnect   = connectTimes.get(phone) || 0;
@@ -2636,7 +2688,7 @@ async function openSession(phone, {
         // Used ONLY for the max-retries / deletion decision.
         // Do NOT use this for the delay decision — it misses the post-pairing 515 case
         // where registered=true (pairing was accepted) but we still need a fast reconnect.
-        const freshPairingErr = streamError && !sock.authState.creds.registered;
+        const freshPairingErr = !versionRejected && streamError && !sock.authState.creds.registered;
 
         // needsFastRetry: use a short 5s delay when we haven't had a STABLE
         // connection for this phone yet.  Covers two cases:
@@ -2670,7 +2722,9 @@ async function openSession(phone, {
         }
 
         let delay;
-        if (needsFastRetry) {
+        if (versionRejected) {
+          delay = 30_000 * Math.pow(2, rejectedAttempts - 1) + Math.floor(Math.random() * 3000);
+        } else if (needsFastRetry) {
           // Quick retry — stay within WhatsApp's credential validity window
           delay = 5_000 + Math.floor(Math.random() * 2000);
         } else if (streamError) {

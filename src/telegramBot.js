@@ -45,6 +45,7 @@ import {
   setChatbotPm,
   setChatbotGroup,
 } from './features/chatbot.js';
+import { runWithSession } from './features/state.js';
 
 const TOKEN     = process.env.TELEGRAM_BOT_TOKEN || '';
 
@@ -266,6 +267,8 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
             send(chatId,
               `🔄 *+${p} replaced* — another device connected with this number.`
             );
+          } else if (reason === 'version_rejected') {
+            send(chatId, `⚠️ *Web version rejected for +${p} (405)*\n\nAutomatic retries paused; saved credentials were kept. Check access to web.whatsapp.com, then restart or use \`/reconnect ${p}\`. Do not delete the session.`);
           } else if (reason === 'forbidden') {
             send(chatId,
               `🔴 *Session rejected for +${p} (403)*\n\n` +
@@ -336,7 +339,7 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
     send(chatId,
       `✅ *Bot is now PUBLIC* 🌍\n\n` +
       `• Anyone can pair their WhatsApp number\n` +
-      `• All commands are open to everyone\n\n` +
+      `• New sessions default to public; existing account settings stay unchanged\n\n` +
       `To close: /private`
     );
   });
@@ -353,7 +356,7 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
     send(chatId,
       `✅ *Bot is now PRIVATE* 🔒\n\n` +
       `• Pairing new numbers is blocked\n` +
-      `• WhatsApp commands are restricted\n\n` +
+      `• Existing paired accounts keep their own WhatsApp settings\n\n` +
       `To open: /public`
     );
   });
@@ -421,9 +424,12 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
     // a FULL, self-consistent auth state captured while the session was
     // actually connected & responding, so it recovers far more reliably than
     // clearing Signal files in place and hoping renegotiation succeeds.
-    const usedSnapshot = hasSnapshot(phone) && restoreFromSnapshot(phone);
+    const versionOnly = getSessions().some(session => session.phone === phone && session.lastDisconnectCode === 405);
+    const usedSnapshot = !versionOnly && hasSnapshot(phone) && restoreFromSnapshot(phone);
 
-    if (usedSnapshot) {
+    if (versionOnly) {
+      send(chatId, `🔄 Reconnecting +${phone} with a refreshed Web version. Existing credentials and encryption keys will be kept.`);
+    } else if (usedSnapshot) {
       send(chatId, `🔄 Reconnecting +${phone}...\n\n_Restoring last known-good session state and restarting. Takes ~5 seconds._`);
     } else {
       send(chatId, `🔄 Reconnecting +${phone}...\n\n_No internal snapshot yet — clearing Signal sessions and restarting. Takes ~5 seconds._`);
@@ -533,28 +539,34 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
   // situation where auto-reply matters most: bot is quiet, owner is offline).
   bot.onText(/^\/chatbot(?:\s+(.+))?$/, (msg, match) => {
     const chatId = msg.chat.id;
-    const args   = (match[1] || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+    if (!isOwner(msg.from?.id)) return send(chatId, '🚫 Owner only.');
+    const args = (match[1] || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const sessions = getSessions();
+    const status = phone => runWithSession(phone, () =>
+      `*+${phone}* — PM ${isChatbotPmEnabled() ? '🟢 ON' : '🔴 OFF'} · Group ${isChatbotGroupEnabled() ? '🟢 ON' : '🔴 OFF'}`);
+    const usage = 'Use `/chatbot <number> on/off` or `/chatbot <number> pm/group on/off`. Use `all` explicitly to change every session.';
+    if (!sessions.length) return send(chatId, '📭 No active sessions.');
+    if (!args.length) return send(chatId, sessions.map(session => status(session.phone)).join('\n') + '\n\n' + usage);
+    let targets;
+    if (args[0] === 'all') { args.shift(); targets = sessions; }
+    else if (/^\+?\d{7,15}$/.test(args[0])) {
+      const phone = normalizePhone(args.shift());
+      targets = sessions.filter(session => session.phone === phone);
+      if (!targets.length) return send(chatId, '❌ That session is not active.');
+    } else if (sessions.length === 1) targets = sessions;
+    else return send(chatId, 'Select a session so other accounts stay unchanged.\n\n' + usage);
     const [a, b] = args;
-
-    const status = () =>
-      `🤖 *Chatbot auto-reply status*\n\n` +
-      `Private messages: ${isChatbotPmEnabled()    ? '🟢 ON' : '🔴 OFF'}\n` +
-      `Groups (@mention/reply only): ${isChatbotGroupEnabled() ? '🟢 ON' : '🔴 OFF'}\n\n` +
-      `When PM is ON, the bot auto-replies with AI to *any* message someone sends ` +
-      `to your number in a private chat — whether you're online or not.\n\n` +
-      `Usage: \`/chatbot on\` · \`/chatbot off\` · \`/chatbot pm on\` · \`/chatbot group on\``;
-
-    if (!args.length) return send(chatId, status());
-
-    if (a === 'on')                    { setChatbotPm(true);  setChatbotGroup(true); }
-    else if (a === 'off')              { setChatbotPm(false); setChatbotGroup(false); }
-    else if (a === 'pm' && b === 'on')    setChatbotPm(true);
-    else if (a === 'pm' && b === 'off')   setChatbotPm(false);
-    else if (a === 'group' && b === 'on') setChatbotGroup(true);
-    else if (a === 'group' && b === 'off')setChatbotGroup(false);
-    else return send(chatId, `❌ Unknown option.\n\n` + status());
-
-    send(chatId, `✅ Updated.\n\n` + status());
+    const valid = args.length === 0 ||
+      (args.length === 1 && ['on', 'off'].includes(a)) ||
+      (args.length === 2 && ['pm', 'group'].includes(a) && ['on', 'off'].includes(b));
+    if (!valid) return send(chatId, '❌ Invalid option.\n\n' + usage);
+    for (const session of targets) runWithSession(session.phone, () => {
+      if (a === 'on' || a === 'off') { setChatbotPm(a === 'on'); setChatbotGroup(a === 'on'); }
+      else if (a === 'pm') setChatbotPm(b === 'on');
+      else if (a === 'group') setChatbotGroup(b === 'on');
+    });
+    return send(chatId, (args.length ? '✅ Updated selected session(s).\n\n' : '') +
+      targets.map(session => status(session.phone)).join('\n'));
   });
 
   // ── /cleanup ────────────────────────────────────────────────────────────────

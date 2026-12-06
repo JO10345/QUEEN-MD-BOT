@@ -134,7 +134,9 @@ async function restoreSessions() {
           saveSession(phone, chatId);
         },
         onDisconnected: (p, reason) => {
-          if (reason === 'logged_out') {
+          if (reason === 'version_rejected') {
+            tgNotify(`⚠️ *Web version rejected for +${p} (405)*\n\nAutomatic retries paused. Saved session and encryption keys were kept. Check access to web.whatsapp.com and restart the bot or use \`/reconnect ${p}\`. No session deletion is needed.`);
+          } else if (reason === 'logged_out') {
             console.log(`🔴 [${p}] Logged out — removing from saved sessions.`);
             removeSession(p);
           } else if (reason === 'forbidden') {
