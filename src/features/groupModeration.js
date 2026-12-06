@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { getSessionId } from './state.js';
 
 const STATE_FILE = join(dirname(fileURLToPath(import.meta.url)), '../../group-moderation.json');
 const MAX_TIMER_MS = 2_147_000_000;
@@ -36,7 +37,7 @@ function normalizeAliases(values) {
 }
 
 function newState() {
-  return { timedMutes: {}, watchedMembers: {} };
+  return { timedMutes: {}, watchedMembers: {}, sessions: {} };
 }
 
 function loadState() {
@@ -50,6 +51,7 @@ function loadState() {
       watchedMembers: parsed?.watchedMembers && typeof parsed.watchedMembers === 'object'
         ? parsed.watchedMembers
         : {},
+      sessions: parsed?.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
     };
   } catch (error) {
     console.warn(`[GroupModeration] Could not read saved group settings: ${error.message}`);
@@ -57,16 +59,30 @@ function loadState() {
   }
 }
 
-const state = loadState();
+const savedState = loadState();
+
+function sessionState() {
+  const id = getSessionId();
+  if (!id) return savedState;
+  if (!Object.hasOwn(savedState.sessions, id)) {
+    savedState.sessions[id] = JSON.parse(JSON.stringify({
+      timedMutes: savedState.timedMutes, watchedMembers: savedState.watchedMembers,
+    }));
+    saveState();
+  }
+  return savedState.sessions[id];
+}
 
 function saveState() {
   const temporaryFile = `${STATE_FILE}.tmp`;
-  writeFileSync(temporaryFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  writeFileSync(temporaryFile, JSON.stringify(savedState, null, 2), { mode: 0o600 });
   renameSync(temporaryFile, STATE_FILE);
 }
 
 function timerFor(sock, groupJid, until) {
-  const existing = timers.get(groupJid);
+  const state = sessionState();
+  const timerKey = `${getSessionId()}|${groupJid}`;
+  const existing = timers.get(timerKey);
   if (existing) clearTimeout(existing);
 
   const run = async () => {
@@ -77,14 +93,14 @@ function timerFor(sock, groupJid, until) {
     if (remaining > 0) {
       const timer = setTimeout(run, Math.min(remaining, MAX_TIMER_MS));
       timer.unref?.();
-      timers.set(groupJid, timer);
+      timers.set(timerKey, timer);
       return;
     }
 
     try {
       await sock.groupSettingUpdate(groupJid, 'not_announcement');
       delete state.timedMutes[groupJid];
-      timers.delete(groupJid);
+      timers.delete(timerKey);
       try {
         saveState();
       } catch (error) {
@@ -98,19 +114,21 @@ function timerFor(sock, groupJid, until) {
       console.warn(`[GroupModeration] Could not unmute ${groupJid}; retrying: ${error.message}`);
       const retry = setTimeout(run, RETRY_UNMUTE_MS);
       retry.unref?.();
-      timers.set(groupJid, retry);
+      timers.set(timerKey, retry);
     }
   };
 
   const timer = setTimeout(run, Math.min(Math.max(0, until - Date.now()), MAX_TIMER_MS));
   timer.unref?.();
-  timers.set(groupJid, timer);
+  timers.set(timerKey, timer);
 }
 
 export function setTimedGroupMute(sock, groupJid, durationMs) {
-  const previous = timers.get(groupJid);
+  const state = sessionState();
+  const timerKey = `${getSessionId()}|${groupJid}`;
+  const previous = timers.get(timerKey);
   if (previous) clearTimeout(previous);
-  timers.delete(groupJid);
+  timers.delete(timerKey);
 
   if (durationMs > 0) {
     const until = Date.now() + durationMs;
@@ -126,14 +144,17 @@ export function setTimedGroupMute(sock, groupJid, durationMs) {
 }
 
 export function clearTimedGroupMute(groupJid) {
-  const timer = timers.get(groupJid);
+  const state = sessionState();
+  const timerKey = `${getSessionId()}|${groupJid}`;
+  const timer = timers.get(timerKey);
   if (timer) clearTimeout(timer);
-  timers.delete(groupJid);
+  timers.delete(timerKey);
   delete state.timedMutes[groupJid];
   saveState();
 }
 
 export function restoreTimedGroupMutes(sock) {
+  const state = sessionState();
   for (const [groupJid, record] of Object.entries(state.timedMutes)) {
     const until = Number(record?.until);
     if (!Number.isFinite(until)) {
@@ -146,6 +167,7 @@ export function restoreTimedGroupMutes(sock) {
 }
 
 export function addWatchedMember(groupJid, target) {
+  const state = sessionState();
   const aliases = normalizeAliases(target);
   if (!groupJid || !aliases.length) throw new Error('No valid group member ID was provided');
 
@@ -160,6 +182,7 @@ export function addWatchedMember(groupJid, target) {
 }
 
 export function removeWatchedMember(groupJid, target) {
+  const state = sessionState();
   const aliases = normalizeAliases(target);
   const entries = state.watchedMembers[groupJid] || [];
   const remaining = entries.filter(entry =>
@@ -173,10 +196,12 @@ export function removeWatchedMember(groupJid, target) {
 }
 
 export function getWatchedMembers(groupJid) {
+  const state = sessionState();
   return (state.watchedMembers[groupJid] || []).map(entry => [...entry]);
 }
 
 export function isWatchedGroupMessage(groupJid, msg) {
+  const state = sessionState();
   if (!groupJid?.endsWith('@g.us') || msg.key?.fromMe) return false;
   const senderAliases = normalizeAliases([
     msg.key?.participant,

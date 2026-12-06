@@ -14,21 +14,16 @@
 
 import { getState, setState } from './state.js';
 
-let pmEnabled    = getState('autotyping_pm',    process.env.AUTOTYPING_PM_ENABLED    === 'true');
-let groupEnabled = getState('autotyping_group', process.env.AUTOTYPING_GROUP_ENABLED === 'true');
-
 const TYPING_DURATION = parseInt(process.env.AUTOTYPING_DURATION_MS || '3000');
 
-export function isAutoTypingPmEnabled()    { return pmEnabled;    }
-export function isAutoTypingGroupEnabled() { return groupEnabled; }
+export function isAutoTypingPmEnabled()    { return getState('autotyping_pm', process.env.AUTOTYPING_PM_ENABLED === 'true'); }
+export function isAutoTypingGroupEnabled() { return getState('autotyping_group', process.env.AUTOTYPING_GROUP_ENABLED === 'true'); }
 
 export function setAutoTypingPm(v) {
-  pmEnabled = Boolean(v);
-  setState('autotyping_pm', pmEnabled);
+  setState('autotyping_pm', Boolean(v));
 }
 export function setAutoTypingGroup(v) {
-  groupEnabled = Boolean(v);
-  setState('autotyping_group', groupEnabled);
+  setState('autotyping_group', Boolean(v));
 }
 export function setAutoTyping(v) {
   setAutoTypingPm(v);
@@ -48,8 +43,8 @@ export function handleAutoTyping(sock, msg) {
     const isPm    = jid.endsWith('@s.whatsapp.net') ||
       jid.endsWith('@c.us') || jid.endsWith('@lid');
 
-    if (isGroup && !groupEnabled) return;
-    if (isPm    && !pmEnabled)    return;
+    if (isGroup && !isAutoTypingGroupEnabled()) return;
+    if (isPm    && !isAutoTypingPmEnabled())    return;
     if (!isGroup && !isPm)        return;
 
     sock.sendPresenceUpdate('composing', jid).catch(() => {});

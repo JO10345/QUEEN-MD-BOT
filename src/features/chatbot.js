@@ -8,7 +8,7 @@
  * - Per-sender conversation history
  */
 
-import { getState, setState } from './state.js';
+import { getState, setState, getSessionId } from './state.js';
 import { getAssistantReply } from './ai-client.js';
 
 export function unwrapMessage(message) {
@@ -35,9 +35,6 @@ export function jidIdentity(jid) {
   return local ? `${local.split(':')[0]}@${domain === 'c.us' ? 's.whatsapp.net' : domain}` : '';
 }
 
-let pmEnabled    = getState('chatbot_pm',    process.env.CHATBOT_PM_ENABLED    === 'true');
-let groupEnabled = getState('chatbot_group', process.env.CHATBOT_GROUP_ENABLED === 'true');
-
 const histories = new Map();
 const inflight  = new Set();
 const HISTORY_MAX_SENDERS = 200;
@@ -53,10 +50,10 @@ function pruneHistories() {
   }
 }
 
-export function isChatbotPmEnabled()    { return pmEnabled; }
-export function isChatbotGroupEnabled() { return groupEnabled; }
-export function setChatbotPm(v)    { pmEnabled    = Boolean(v); setState('chatbot_pm',    pmEnabled); }
-export function setChatbotGroup(v) { groupEnabled = Boolean(v); setState('chatbot_group', groupEnabled); }
+export function isChatbotPmEnabled()    { return getState('chatbot_pm', process.env.CHATBOT_PM_ENABLED === 'true'); }
+export function isChatbotGroupEnabled() { return getState('chatbot_group', process.env.CHATBOT_GROUP_ENABLED === 'true'); }
+export function setChatbotPm(v)    { setState('chatbot_pm', Boolean(v)); }
+export function setChatbotGroup(v) { setState('chatbot_group', Boolean(v)); }
 
 function cleanReply(text) {
   if (!text) return '';
@@ -95,8 +92,8 @@ export function shouldHandleChatbot(sock, msg, body, botJid) {
   const isPm    = jid.endsWith('@s.whatsapp.net') ||
     jid.endsWith('@c.us') || jid.endsWith('@lid');
 
-  if (isGroup && !groupEnabled) return false;
-  if (isPm    && !pmEnabled)    return false;
+  if (isGroup && !isChatbotGroupEnabled()) return false;
+  if (isPm    && !isChatbotPmEnabled())    return false;
   if (!isGroup && !isPm)        return false;
 
   if (isGroup && process.env.CHATBOT_GROUP_MODE?.toLowerCase() === 'mentions') {
@@ -124,7 +121,7 @@ export async function handleChatbot(sock, msg, body, botJid) {
   if (!cleanBody) return false;
 
   const sender = msg.key.participant || jid;
-  const historyKey = `${jidIdentity(sock.user?.id || botJid)}|${jid}|${sender}`;
+  const historyKey = `${getSessionId() || jidIdentity(sock.user?.id || botJid)}|${jid}|${sender}`;
   if (inflight.has(historyKey)) return false;
   inflight.add(historyKey);
 
@@ -182,10 +179,9 @@ async function sendWithFallback(sock, jid, text, quotedMsg) {
 }
 
 export function clearChatbotHistory(sender) {
-  if (sender) {
-    for (const key of histories.keys()) {
-      if (key.endsWith(`|${sender}`)) histories.delete(key);
-    }
+  const session = getSessionId();
+  for (const key of histories.keys()) {
+    if (session && !key.startsWith(`${session}|`)) continue;
+    if (!sender || key.endsWith(`|${sender}`)) histories.delete(key);
   }
-  else histories.clear();
 }

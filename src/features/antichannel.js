@@ -15,7 +15,7 @@
  *   !antichannel list   — owner: list all protected groups
  */
 
-import { getState, setState } from './state.js';
+import { getState, setState, getSessionId } from './state.js';
 
 const KEY      = 'antichannel_groups';
 const MAX_WARNS = 3;
@@ -71,7 +71,7 @@ function isChannelContent(msg, body) {
 // ── Warn tracker ──────────────────────────────────────────────────────────────
 
 const warnMap = new Map();
-const wKey    = (g, s) => `${g}:${s}`;
+const wKey    = (g, s) => `${getSessionId()}|${g}:${s}`;
 
 function bareNum(jid) {
   return (jid || '').split(':')[0].split('@')[0].replace(/[^0-9]/g, '');

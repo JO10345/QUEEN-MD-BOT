@@ -12,7 +12,7 @@ import {
   downloadContentFromMessage,
   downloadMediaMessage,
 } from '@whiskeysockets/baileys';
-import { getState, setState }   from './state.js';
+import { getState, setState, getSessionId } from './state.js';
 
 function normalizeSessionId(value) {
   if (!value) return '';
@@ -25,11 +25,6 @@ function normalizeSessionId(value) {
     return local.replace(/\D/g, '');
   }
   return `${local}@${server}`;
-}
-
-function stateKey(sessionId) {
-  const normalized = normalizeSessionId(sessionId);
-  return normalized ? `antidelete:${normalized}` : 'antidelete';
 }
 
 function cacheKey(sessionId, messageId) {
@@ -58,18 +53,10 @@ function pairedSocketJid(sock, sessionId, fallback = '') {
 }
 
 export function isAntiDeleteEnabled(sessionId = '') {
-  if (!normalizeSessionId(sessionId)) return getState('antidelete', false);
-  // Read the legacy global toggle as a migration fallback. A paired account's
-  // first explicit command stores its own value and clears that old default.
-  return getState(stateKey(sessionId), getState('antidelete', false));
+  return getState('antidelete', false, normalizeSessionId(sessionId) || getSessionId());
 }
 export function setAntiDelete(v, sessionId = '') {
-  if (normalizeSessionId(sessionId)) {
-    setState(stateKey(sessionId), Boolean(v));
-    if (getState('antidelete', false)) setState('antidelete', false);
-    return;
-  }
-  setState('antidelete', Boolean(v));
+  setState('antidelete', Boolean(v), normalizeSessionId(sessionId) || getSessionId());
 }
 
 // ── Download concurrency guard ────────────────────────────────────────────────

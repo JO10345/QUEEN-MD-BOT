@@ -18,7 +18,7 @@
  *   !antilink on/off/list
  */
 
-import { getState, setState } from './state.js';
+import { getState, setState, getSessionId } from './state.js';
 
 const KEY = 'antilink_groups';
 const KICK_KEY = 'antilink_kick_groups';
@@ -53,7 +53,7 @@ function bareNum(jid) {
 
 // Warn tracker: `${groupJid}:${senderNum}` → count
 const warnMap = new Map();
-const wKey    = (g, s) => `${g}:${s}`;
+const wKey    = (g, s) => `${getSessionId()}|${g}:${s}`;
 
 export function getWarnCount(groupJid, senderNum) {
   return warnMap.get(wKey(groupJid, senderNum)) || 0;
@@ -69,9 +69,10 @@ export function resetWarnForUser(groupJid, senderNum) {
 }
 function getAllWarns(groupJid) {
   const result = [];
+  const prefix = `${getSessionId()}|${groupJid}:`;
   for (const [key, count] of warnMap.entries()) {
-    if (key.startsWith(groupJid + ':')) {
-      const num = key.slice(groupJid.length + 1);
+    if (key.startsWith(prefix)) {
+      const num = key.slice(prefix.length);
       result.push({ num, count });
     }
   }

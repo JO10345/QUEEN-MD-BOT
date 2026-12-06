@@ -14,9 +14,6 @@
 import { getState, setState } from './state.js';
 
 // Default both to OFF — user enables them explicitly
-let pmEnabled    = getState('autoreact_pm',    process.env.AUTOREACT_PM_ENABLED    === 'true');
-let groupEnabled = getState('autoreact_group', process.env.AUTOREACT_GROUP_ENABLED === 'true');
-
 const DEFAULT_EMOJIS = [
   '❤️', '👍', '😂', '😮', '😢', '🙏',
   '🔥', '🎉', '💯', '👏', '✅', '😍',
@@ -46,11 +43,11 @@ function randomEmoji() {
   return pool[Math.floor(Math.random() * pool.length)];
 }
 
-export function isAutoReactPmEnabled()    { return pmEnabled; }
-export function isAutoReactGroupEnabled() { return groupEnabled; }
-export function setAutoReactPm(v)    { pmEnabled    = Boolean(v); setState('autoreact_pm',    pmEnabled);    }
-export function setAutoReactGroup(v) { groupEnabled = Boolean(v); setState('autoreact_group', groupEnabled); }
-export function isAutoReactEnabled() { return pmEnabled || groupEnabled; }
+export function isAutoReactPmEnabled()    { return getState('autoreact_pm', process.env.AUTOREACT_PM_ENABLED === 'true'); }
+export function isAutoReactGroupEnabled() { return getState('autoreact_group', process.env.AUTOREACT_GROUP_ENABLED === 'true'); }
+export function setAutoReactPm(v)    { setState('autoreact_pm', Boolean(v)); }
+export function setAutoReactGroup(v) { setState('autoreact_group', Boolean(v)); }
+export function isAutoReactEnabled() { return isAutoReactPmEnabled() || isAutoReactGroupEnabled(); }
 export function setAutoReact(v) { setAutoReactPm(v); setAutoReactGroup(v); }
 
 /**
@@ -69,8 +66,8 @@ export async function handleAutoReact(sock, msg, prefix) {
       jid.endsWith('@c.us') || jid.endsWith('@lid');
 
     if (!isGroup && !isPm) return false;
-    if (isGroup && !groupEnabled) return false;
-    if (isPm    && !pmEnabled)    return false;
+    if (isGroup && !isAutoReactGroupEnabled()) return false;
+    if (isPm    && !isAutoReactPmEnabled())    return false;
 
     const msgId  = msg.key.id;
     if (!msgId) return false;

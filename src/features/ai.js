@@ -1,4 +1,5 @@
 import { getAssistantReply } from './ai-client.js';
+import { getSessionId } from './state.js';
 
 const histories = new Map(); // sender → message history
 
@@ -9,7 +10,8 @@ export async function handleAI(sock, msg, text) {
   const limit   = parseInt(process.env.AI_HISTORY_LIMIT || '10');
 
   try {
-    const history = histories.get(sender) || [];
+    const key = `${getSessionId() || sock.user?.id || ''}|${jid}|${sender}`;
+    const history = histories.get(key) || [];
 
     await sock.sendMessage(jid, { react: { text: '🤔', key: msg.key } });
 
@@ -21,7 +23,7 @@ export async function handleAI(sock, msg, text) {
 
     history.push({ role: 'user', content: text });
     history.push({ role: 'assistant', content: reply });
-    histories.set(sender, history.slice(-limit));
+    histories.set(key, history.slice(-limit));
 
     await sock.sendMessage(jid, {
       text: `🤖 *${botName}*\n\n${reply}`,
@@ -36,5 +38,8 @@ export async function handleAI(sock, msg, text) {
 }
 
 export function clearAIHistory(sender) {
-  histories.delete(sender);
+  const session = getSessionId();
+  for (const key of histories.keys()) {
+    if ((!session || key.startsWith(`${session}|`)) && key.endsWith(`|${sender}`)) histories.delete(key);
+  }
 }
