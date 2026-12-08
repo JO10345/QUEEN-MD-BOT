@@ -847,7 +847,7 @@ function buildHelpText(category, botIsPublic = true, sessionId = '') {
     lines.push(`💬 Auto-React    PM:${arPm} Group:${arGr}  › ${P}autoreact on/off · emoji <3 emoji>`);
     lines.push(`🤖 Chatbot       PM:${cbPm} Group:${cbGr}  › ${P}chatbot on/off`);
     lines.push(`👁️ Auto-Status   View:${asV} Reply:${asR} React:${asReact}  › ${P}autostatus on/off  ·  react <3 emoji>`);
-    lines.push(`👀 View-Once     ${voOn}  › ${P}viewonce on/off  ·  ${P}vv (reply to reveal)`);
+    lines.push(`👀 Anti-ViewOnce ${voOn}  › ${P}antiview on/off  ·  ${P}viewonce on/off  ·  ${P}vv`);
     lines.push(`🗑️ Anti-Delete   ${adOn}  › ${P}antidelete on/off`);
     lines.push(`🎨 Customise  › ${P}setppbot · ${P}setbio · ${P}update`);
     lines.push(`🔗 Pair a number  › ${P}pair <country-code + number>  (private chat)`);
@@ -982,7 +982,7 @@ async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, 
   const adminOnly = ['public','private','botpublic','botmode',
     'autoreact','chatbot','autotyping','autotype','autostatus',
     'antilink','nolink','setppbot','setbio','update','upgrade',
-    'viewonce','vo','antidelete','ad','warn','resetwarn','clearwarn','antichannel','welcome'];
+    'viewonce','vo','antiview','antiviewonce','antidelete','ad','warn','resetwarn','clearwarn','antichannel','welcome'];
   if (!admin && adminOnly.includes(cmd)) {
     // A paired account's outgoing command also arrives as an incoming message
     // at other paired accounts in the chat. They must not act or echo a reply.
@@ -1626,13 +1626,13 @@ async function handleCommand(sock, msg, jid, sender, fromMe, cmd, args, hasImg, 
     }
   }
 
-  // ── View Once bypass ───────────────────────────────────────────────────────
-  if (cmd === 'viewonce' || cmd === 'vo') {
+  // ── View Once / Anti-ViewOnce bypass ──────────────────────────────────────
+  if (cmd === 'viewonce' || cmd === 'vo' || cmd === 'antiview' || cmd === 'antiviewonce') {
     const val = (args || '').trim().toLowerCase();
-    if (val === 'on')  { setViewOnce(true);  return sock.sendMessage(jid, { text: `👀 *View Once bypass:* 🟢 ON\n\nAll view-once photos/videos will be re-sent.` }, { quoted: msg }); }
-    if (val === 'off') { setViewOnce(false); return sock.sendMessage(jid, { text: `👀 *View Once bypass:* 🔴 OFF` }, { quoted: msg }); }
+    if (val === 'on')  { setViewOnce(true);  return sock.sendMessage(jid, { text: `👀 *Anti-View-Once:* 🟢 ON\n\nIncoming view-once photos, videos, and voice notes will be forwarded privately to this paired WhatsApp account.` }, { quoted: msg }); }
+    if (val === 'off') { setViewOnce(false); return sock.sendMessage(jid, { text: `👀 *Anti-View-Once:* 🔴 OFF` }, { quoted: msg }); }
     return sock.sendMessage(jid, {
-      text: `👀 *View Once bypass:* ${isViewOnceEnabled() ? '🟢 ON' : '🔴 OFF'}\n\n  *${PREFIX}viewonce on*  — re-send all view-once media\n  *${PREFIX}viewonce off* — disable`,
+      text: `👀 *Anti-View-Once:* ${isViewOnceEnabled() ? '🟢 ON' : '🔴 OFF'}\n\n  *${PREFIX}antiview on*   — forward view-once media to this paired account\n  *${PREFIX}antiview off*  — disable\n  *${PREFIX}vv*            — reply to a view-once message to reveal it`,
     }, { quoted: msg });
   }
 
@@ -1891,6 +1891,9 @@ function attachMessageHandler(
 
   onSession('messages.upsert', async ({ messages, type }) => {
     const incoming = messages || [];
+    // History/appends may supply the original after its notify placeholder.
+    // Retain metadata before the live-command filter, without replaying commands.
+    for (const message of incoming) cacheViewOnceMessage(sock, message);
     // Process live incoming messages plus status updates included in history
     // sync. Statuses must be handled before the normal decrypted-message checks
     // because Baileys can emit a status key without a message payload.
@@ -1939,6 +1942,9 @@ function attachMessageHandler(
         // (e.g. read-receipts, key updates, revoke notices) — these have
         // msg.message=null or only a protocolMessage/senderKeyDistributionMessage.
         if (!m) {
+          // A deliberately withheld view-once placeholder is not corrupt Signal
+          // state. Never trigger key-clearing/decryption recovery because of it.
+          if (msg.key?.isViewOnce === true) continue;
           noteUndecryptedMessage(jid, msg);
           continue;
         }
@@ -2172,6 +2178,15 @@ function attachMessageHandler(
 
   onSession('messages.update', (updates) => {
     const items = Array.isArray(updates) ? updates : updates ? [updates] : [];
+    for (const item of items) {
+      if (item?.update?.message) {
+        const merged = { ...item.update, key: { ...item.key, ...item.update.key } };
+        cacheViewOnceMessage(sock, merged);
+        if (!merged.key?.fromMe) {
+          handleViewOnce(sock, merged).catch((e) => { console.error('[ViewOnce] error:', e.message); });
+        }
+      }
+    }
     for (const update of items) {
       const protocol = update?.update?.message?.protocolMessage ||
         update?.update?.protocolMessage ||

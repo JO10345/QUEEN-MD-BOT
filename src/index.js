@@ -14,16 +14,13 @@ import 'dotenv/config';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { fork } from 'child_process';
 
-import {
-  createSession,
-  configureSessionPersistence,
-  cleanTempFiles,
-  AUTH_BASE,
-  MAX_SESSIONS,
-  BOT_NAME,
-} from './whatsapp.js';
-import { startTelegramBot, sendTelegramMessage } from './telegramBot.js';
+// The lightweight parent never opens WhatsApp or Telegram connections.
+// Each worker is a fresh Node process, so updates reload every imported module.
+let createSession, configureSessionPersistence, cleanTempFiles, stopSession, getSessions;
+let AUTH_BASE, MAX_SESSIONS, BOT_NAME, startTelegramBot, sendTelegramMessage;
+let telegramRuntime;
 
 const __dirname     = dirname(fileURLToPath(import.meta.url));
 const SESSIONS_FILE = join(__dirname, '../sessions.json');
@@ -33,11 +30,13 @@ const SESSIONS_FILE = join(__dirname, '../sessions.json');
 const PREFIX = process.env.PREFIX || '!';
 const DEBUG  = process.env.DEBUG === 'true';
 
+function printBanner() {
 console.log('\n╔══════════════════════════════════════════════╗');
 console.log(`║  👑  ${BOT_NAME}`.padEnd(46) + '║');
 console.log(`║  Max sessions: ${MAX_SESSIONS}  |  Prefix: ${PREFIX}  |  Debug: ${DEBUG?'ON':'OFF'}`.padEnd(46) + '║');
 console.log(`║  Control via Telegram bot (/pair <number>)`.padEnd(46) + '║');
 console.log('╚══════════════════════════════════════════════╝\n');
+}
 
 // ── Session Persistence ────────────────────────────────────────────────────────
 
@@ -182,6 +181,7 @@ async function restoreSessions() {
 // ── Auto Cleanup ───────────────────────────────────────────────────────────────
 
 // Run cleanup once on startup (after 10s) and every 30 minutes thereafter
+function startRuntimeTasks() {
 setTimeout(cleanTempFiles, 10_000);
 setInterval(cleanTempFiles, 30 * 60 * 1000);
 
@@ -204,6 +204,7 @@ setInterval(() => {
     if (typeof global.gc === 'function') global.gc();
   }
 }, 5 * 60 * 1000); // every 5 minutes
+}
 
 // ── Main ───────────────────────────────────────────────────────────────────────
 
@@ -211,7 +212,7 @@ async function main() {
   // Both pairing entry points use the same saved-session registry.
   configureSessionPersistence({ onSaveSession: saveSession, onRemoveSession: removeSession });
   // 1. Start Telegram pairing bot
-  startTelegramBot({ onRemoveSession: removeSession, onSaveSession: saveSession });
+  telegramRuntime = startTelegramBot({ onRemoveSession: removeSession, onSaveSession: saveSession });
 
   // 2. Restore previously paired sessions
   await restoreSessions();
@@ -227,6 +228,7 @@ async function main() {
 
 // ── Global Crash Guards ────────────────────────────────────────────────────────
 
+function installCrashGuards() {
 process.on('uncaughtException', err => {
   const msg = (err?.message || '').toLowerCase();
   if (msg.includes('bad mac') || msg.includes('badmac')) {
@@ -243,8 +245,92 @@ process.on('unhandledRejection', reason => {
     console.error('⚡ Unhandled rejection:', reason);
   }
 });
+}
 
-main().catch(err => {
-  console.error('Fatal startup error:', err.message);
-  process.exit(1);
-});
+async function runWorker() {
+  ({ createSession, configureSessionPersistence, cleanTempFiles, stopSession,
+    getSessions, AUTH_BASE, MAX_SESSIONS, BOT_NAME } = await import('./whatsapp.js'));
+  ({ startTelegramBot, sendTelegramMessage } = await import('./telegramBot.js'));
+  printBanner();
+  installCrashGuards();
+  startRuntimeTasks();
+  let closing = false;
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    // Disconnect, never log out or remove saved auth during a restart.
+    for (const session of getSessions()) {
+      try { stopSession(session.phone); } catch {}
+    }
+    try {
+      await Promise.race([
+        Promise.resolve(telegramRuntime?.stopPolling?.({ cancel: true })),
+        new Promise(resolve => setTimeout(resolve, 2000)),
+      ]);
+    } catch {}
+    // Allow already-queued credential writes to complete.
+    setTimeout(() => process.exit(0), 1000);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+  process.on('disconnect', shutdown);
+  await main();
+}
+
+function supervise() {
+  let child, restartTimer, killTimer;
+  let stopping = false, failures = 0;
+  const entry = fileURLToPath(import.meta.url);
+  const launch = () => {
+    if (stopping) return;
+    const startedAt = Date.now();
+    child = fork(entry, process.argv.slice(2), {
+      cwd: join(__dirname, '..'),
+      env: { ...process.env, QUEEN_BOT_WORKER: '1' },
+      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+      // A watch/inspector wrapper must not recursively propagate to children.
+      execArgv: process.execArgv.filter(arg => !/^--(?:watch|inspect)/.test(arg)),
+    });
+    let updateRestart = false;
+    child.on('message', message => {
+      if (message?.type === 'queen:update-restart' && !stopping && !updateRestart) {
+        updateRestart = true;
+        // Only the parent requests shutdown. The next worker starts after exit,
+        // never alongside an old worker using the same authentication files.
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => child?.kill('SIGKILL'), 8000);
+      }
+    });
+    child.on('error', error => console.error(`[Supervisor] Worker error (${error.code || 'spawn failed'}).`));
+    child.once('close', (code, signal) => {
+      clearTimeout(killTimer);
+      child = null;
+      if (stopping) return process.exit(0);
+      if (updateRestart || code === 0 || Date.now() - startedAt > 60_000) failures = 0;
+      else failures++;
+      const delay = updateRestart || code === 0 ? 1000 : Math.min(2000 * 2 ** Math.min(failures, 5), 60_000);
+      console.log(`♻️ [Supervisor] Worker stopped (${signal || code}); starting fresh in ${delay / 1000}s.`);
+      restartTimer = setTimeout(launch, delay);
+    });
+  };
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    clearTimeout(restartTimer);
+    if (!child) return process.exit(0);
+    child.kill('SIGTERM');
+    killTimer = setTimeout(() => child?.kill('SIGKILL'), 8000);
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  launch();
+}
+
+if (process.env.QUEEN_BOT_WORKER === '1' && process.connected) {
+  await runWorker().catch(error => {
+    console.error('Fatal startup error:', error.message);
+    process.exit(1);
+  });
+} else {
+  supervise();
+}
