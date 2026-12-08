@@ -38,7 +38,10 @@ const PRESERVE = [
   '.git',
   'package-lock.json',
   'state.json',
+  'sessions.json',
+  'group-moderation.json',
 ];
+let updateInProgress = false;
 
 /**
  * Recursively count files in a directory (excluding PRESERVE).
@@ -87,12 +90,17 @@ export async function handleUpdate(sock, msg) {
     }, { quoted: msg });
     return;
   }
+  if (updateInProgress) {
+    return sock.sendMessage(jid, { text: '⏳ An update or restart is already in progress. Please wait.' }, { quoted: msg });
+  }
+  updateInProgress = true;
+  let restartScheduled = false;
 
+  try {
   await sock.sendMessage(jid, {
     text: `⏳ *Updating ${process.env.BOT_NAME || 'bot'}*\n\n📦 Repo: *${repo}*\n🌿 Branch: \`${branch}\`\n\n_Downloading fresh copy..._`,
   }, { quoted: msg });
 
-  try {
     const url = `https://codeload.github.com/${repo}/tar.gz/refs/heads/${branch}`;
     const tmpRoot   = join(BOT_ROOT, 'temp');
     const tarPath   = join(tmpRoot, 'update.tar.gz');
@@ -170,33 +178,59 @@ export async function handleUpdate(sock, msg) {
     try { rmSync(extractTo, { recursive: true, force: true }); } catch {}
     try { rmSync(stageRoot, { recursive: true, force: true }); } catch {}
 
-    // ── Report ──────────────────────────────────────────────────────────────
-    await sock.sendMessage(jid, {
+    // The existing entry point supervises a single worker even without PM2.
+    // Merely calling exit(0) on an unsupervised bot is a STOP, not a restart.
+    const parentManaged = process.env.QUEEN_BOT_WORKER === '1' &&
+      process.connected && typeof process.send === 'function';
+    const externallyManaged = process.env.pm_id !== undefined || Boolean(process.env.INVOCATION_ID);
+    const canRestart = parentManaged || externallyManaged;
+    // Losing the confirmation message must not prevent a completed update
+    // from restarting. No keys, settings or session registrations are removed.
+    try { await sock.sendMessage(jid, {
       text:
         `✅ *Update complete!*\n\n` +
         `📦 Repo: *${repo}*\n` +
         `🌿 Branch: \`${branch}\`\n` +
         `📁 Top-level items copied: *${copied}*\n` +
         `📝 Total files refreshed: *${totalFiles}*\n` +
-        `💾 Preserved: \`auth_info\`, \`.env\`, \`node_modules\`, \`state.json\`\n\n` +
-        `♻️ Restarting in 3s...\n\n` +
-        `_If you started the bot manually, run \`node src/index.js\` again._\n` +
-        `_If you use pm2/systemd, it will auto-restart._`,
-    }, { quoted: msg });
+        `💾 Preserved: auth, configuration, paired sessions and settings.\n\n` +
+        (canRestart ? `♻️ Restarting automatically in 3s. Your saved accounts will reconnect.` :
+          `⚠️ This running process uses the old launcher. Restart it once with \`node src/index.js\` to activate automatic restarts for future updates. The current bot has not been stopped.`),
+    }, { quoted: msg }); } catch {
+      console.warn('[Update] Files updated; confirmation delivery failed.');
+    }
 
-    setTimeout(() => process.exit(0), 3000);
+    if (canRestart) {
+      restartScheduled = true;
+      setTimeout(() => {
+        if (parentManaged) {
+          process.send({ type: 'queen:update-restart' }, error => {
+            if (!error) return;
+            updateInProgress = false;
+            console.error('[Update] Restart request failed; current process was kept running.');
+          });
+        } else {
+          process.exit(0); // PM2/systemd explicitly manages this legacy process.
+        }
+      }, 3000);
+    }
   } catch (err) {
-    console.error('Update error:', err);
+    // Axios errors include request headers (including the private GitHub token).
+    // Log only status, never the error object or its request configuration.
+    console.error(`[Update] Failed (${Number(err.response?.status) || 'file operation'}).`);
     try { rmSync(join(BOT_ROOT, 'temp', 'update.tar.gz'), { force: true }); } catch {}
     try { rmSync(join(BOT_ROOT, 'temp', 'update'), { recursive: true, force: true }); } catch {}
     try { rmSync(join(BOT_ROOT, 'temp', 'update-stage'), { recursive: true, force: true }); } catch {}
     await sock.sendMessage(jid, {
       text:
-        `❌ *Update failed*\n\n_${err.message}_\n\n` +
+        `❌ *Update failed; no automatic restart was requested.*\n\n` +
+        (err.response?.status ? `GitHub returned HTTP ${Number(err.response.status)}.\n\n` : '') +
         `Check that:\n` +
         `  • *GITHUB_REPO* is correct (\`username/repository\`)\n` +
         `  • Branch *${branch}* exists\n` +
         `  • Repo is public, OR set *GITHUB_TOKEN* in .env`,
     }, { quoted: msg });
+  } finally {
+    if (!restartScheduled) updateInProgress = false;
   }
 }
