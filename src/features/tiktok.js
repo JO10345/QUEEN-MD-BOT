@@ -1,6 +1,7 @@
 /**
- * TikTok safe-v3: bounded disk download, one delivery at a time, no FFmpeg
- * previews. Personal/Business pairing and all other commands stay unchanged.
+ * TikTok safe-v4: bounded disk download, one delivery at a time, no FFmpeg
+ * previews, reclaimable-cache-aware memory guard. Personal/Business pairing
+ * and all other commands stay unchanged.
  */
 import axios from 'axios';
 import { createWriteStream, mkdirSync, unlinkSync, readFileSync } from 'fs';
@@ -13,11 +14,17 @@ import { randomUUID } from 'crypto';
 const TEMP_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'temp');
 const MB = 1024 * 1024;
 const MAX_VIDEO_BYTES = 48 * MB;
-const MIN_FREE_BYTES = 96 * MB;
+const DEFAULT_MIN_FREE_MB = 24;
 const DOCUMENT_THRESHOLD = 12 * MB;
-const BUILD = 'safe-v3';
+const BUILD = 'safe-v4';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 let activeDelivery = false;
+
+function minFreeBytes(env = process.env) {
+  const configured = Number(env?.TIKTOK_MIN_FREE_MB);
+  if (Number.isFinite(configured) && configured >= 0 && configured <= 512) return Math.round(configured * MB);
+  return DEFAULT_MIN_FREE_MB * MB;
+}
 
 export const TT_APIS = [
   process.env.TIKTOK_API_URL,
@@ -45,30 +52,56 @@ function safeUnlink(filePath) {
   if (filePath) { try { unlinkSync(filePath); } catch {} }
 }
 
-// cgroup usage includes other sessions/processes and file cache, unlike this
-// worker's RSS. Failure to read it is not treated as evidence of free memory.
+function parseReclaimableCgroupBytes(statText, version) {
+  const fields = Object.create(null);
+  for (const line of String(statText || '').split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length === 2) {
+      const value = Number(parts[1]);
+      if (Number.isFinite(value) && value >= 0) fields[parts[0]] = value;
+    }
+  }
+  if (version === 2) return (fields.inactive_file || 0) + (fields.slab_reclaimable || 0);
+  return fields.total_inactive_file ?? fields.inactive_file ?? 0;
+}
+
+// cgroup usage includes other sessions/processes and reclaimable file cache.
+// Subtract reclaimable page cache (same working-set formula used by Docker/K8s)
+// so healthy containers with warm disk cache are not falsely blocked.
 export function getTikTokMemoryStatus(read = readFileSync, runtime = process) {
   const rssBytes = runtime.memoryUsage().rss;
-  for (const [limitFile, usedFile] of [
-    ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'],
-    ['/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes'],
+  for (const [limitFile, usedFile, statFile, version] of [
+    ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory.stat', 2],
+    ['/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes', '/sys/fs/cgroup/memory/memory.stat', 1],
   ]) {
     try {
       const limit = Number(String(read(limitFile, 'utf8')).trim());
       const used = Number(String(read(usedFile, 'utf8')).trim());
       if (Number.isFinite(limit) && limit > 0 && limit < 2 ** 60 && Number.isFinite(used) && used >= 0) {
-        return { rssBytes, limitBytes: limit, freeBytes: Math.max(0, limit - used) };
+        let reclaimableBytes = 0;
+        try {
+          reclaimableBytes = Math.min(used, parseReclaimableCgroupBytes(read(statFile, 'utf8'), version));
+        } catch {}
+        const workingSetBytes = Math.max(0, used - reclaimableBytes);
+        return { rssBytes, limitBytes: limit, reclaimableBytes, freeBytes: Math.max(0, limit - workingSetBytes) };
       }
     } catch {}
   }
   const available = runtime.availableMemory?.();
-  return { rssBytes, limitBytes: null,
+  return { rssBytes, limitBytes: null, reclaimableBytes: 0,
     freeBytes: Number.isFinite(available) && available >= 0 ? available : null };
 }
 function checkMemory() {
   const status = getTikTokMemoryStatus();
-  if (status.freeBytes !== null && status.freeBytes < MIN_FREE_BYTES) {
-    throw failure('TT_MEMORY', 'Host memory is low; TikTok was stopped safely. Try after other jobs finish.');
+  const minFree = minFreeBytes();
+  if (status.freeBytes !== null && status.freeBytes < minFree) {
+    const freeMB = Math.round(status.freeBytes / MB);
+    const rssMB = Math.round(status.rssBytes / MB);
+    const limitPart = status.limitBytes ? ` / ${Math.round(status.limitBytes / MB)} MB limit` : '';
+    throw failure(
+      'TT_MEMORY',
+      `Host memory is low (${freeMB} MB free${limitPart}, RSS ${rssMB} MB); TikTok was stopped safely. Try after other jobs finish.`,
+    );
   }
   return status;
 }
@@ -288,7 +321,7 @@ export async function handleTiktok(sock, msg, args, { http = axios, endpoints = 
   let tempFile;
   try {
     const memory = checkMemory();
-    console.log(`[TIKTOK ${BUILD}] starting; RSS=${Math.round(memory.rssBytes / MB)}MB; free=${memory.freeBytes === null ? 'unknown' : Math.round(memory.freeBytes / MB) + 'MB'}`);
+    console.log(`[TIKTOK ${BUILD}] starting; RSS=${Math.round(memory.rssBytes / MB)}MB; free=${memory.freeBytes === null ? 'unknown' : Math.round(memory.freeBytes / MB) + 'MB'}${memory.limitBytes ? '; limit=' + Math.round(memory.limitBytes / MB) + 'MB' : ''}${memory.reclaimableBytes ? '; cache=' + Math.round(memory.reclaimableBytes / MB) + 'MB' : ''}`);
     await sock.sendMessage(jid, { text: `⬇️ *Downloading TikTok video…* (${BUILD})\nStandard quality • one job at a time • no preview processing` }, { quoted: msg });
     const downloaded = await fetchTikTokVideo(url, http, endpoints);
     tempFile = downloaded.filePath;
