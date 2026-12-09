@@ -50,16 +50,30 @@ function loadSavedSessions() {
   }
 }
 
-export function saveSession(phone, chatId = null) {
+export function saveSession(phone, chatId = null, companionMode = null) {
   const saved = loadSavedSessions();
   const existing = saved.find(s => s.phone === phone);
+  const mode = companionMode === 'android' ? 'android' : (companionMode === 'web' ? 'web' : null);
   if (!existing) {
-    saved.push({ phone, addedAt: Date.now(), chatId });
+    const record = { phone, addedAt: Date.now(), chatId };
+    if (mode === 'android') record.companionMode = 'android';
+    saved.push(record);
     writeFileSync(SESSIONS_FILE, JSON.stringify({ sessions: saved }, null, 2));
-  } else if (chatId && !existing.chatId) {
-    // Store chat ID so the restore path can send Telegram notifications
-    existing.chatId = chatId;
-    writeFileSync(SESSIONS_FILE, JSON.stringify({ sessions: saved }, null, 2));
+  } else {
+    let changed = false;
+    if (chatId && !existing.chatId) {
+      // Store chat ID so the restore path can send Telegram notifications
+      existing.chatId = chatId;
+      changed = true;
+    }
+    if (mode === 'android' && existing.companionMode !== 'android') {
+      existing.companionMode = 'android';
+      changed = true;
+    } else if (mode === 'web' && existing.companionMode) {
+      delete existing.companionMode;
+      changed = true;
+    }
+    if (changed) writeFileSync(SESSIONS_FILE, JSON.stringify({ sessions: saved }, null, 2));
   }
 }
 
@@ -95,7 +109,7 @@ async function restoreSessions() {
 
   console.log(`♻️  Restoring ${saved.length} saved session(s)...`);
 
-  for (const { phone, chatId } of saved) {
+  for (const { phone, chatId, companionMode } of saved) {
     // Check auth directory exists
     const authDir = join(AUTH_BASE, phone);
     if (!existsSync(authDir)) {
@@ -112,6 +126,7 @@ async function restoreSessions() {
 
     try {
       await createSession(phone, {
+        ...(companionMode ? { companionMode } : {}),
         onPairingCode: (code) => {
           const formatted = code.match(/.{1,4}/g)?.join('-') ?? code;
           console.log(`🔑 [${phone}] Re-pairing needed; delivering code privately`);
@@ -130,7 +145,7 @@ async function restoreSessions() {
         },
         onConnected: (jid) => {
           console.log(`✅ [${phone}] Restored → ${jid}`);
-          saveSession(phone, chatId);
+          saveSession(phone, chatId, companionMode);
         },
         onDisconnected: (p, reason) => {
           if (reason === 'version_rejected') {

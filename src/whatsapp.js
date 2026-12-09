@@ -54,7 +54,7 @@ import { handleYouTube, handleYtDl, handleYtSearch } from './features/youtube.js
 import { handleWeather }            from './features/weather.js';
 import { handleAI, clearAIHistory } from './features/ai.js';
 import { handleGemini }             from './features/gemini.js';
-import { findAutoreply }            from './features/autoreplies.js';
+import { matchAutoreply, claimAutoreplySlot } from './features/autoreplies.js';
 import {
   applyBotCustomization,
   setBotImage,
@@ -514,6 +514,10 @@ function pruneSeenSet(seenMap) {
   }
 }
 
+function normalizeCompanionMode(mode) {
+  return String(mode || '').trim().toLowerCase() === 'android' ? 'android' : 'web';
+}
+
 export function getSessions() {
   const list = Array.from(sessions.values());
   for (const [phone, createdAt] of startingSessions) {
@@ -525,6 +529,7 @@ export function getSessions() {
     jid:       s.jid || '—',
     createdAt: s.createdAt,
     retries:   s.retries,
+    companionMode: s.companionMode || getState('companion_mode', 'web', s.phone),
     lastDisconnectCode: s.lastDisconnectCode,
   }));
 }
@@ -626,6 +631,7 @@ export function deleteSession(phone) {
   _teardownSocket(phone);
   clearSessionRuntime(phone);
   welcomedPhones.delete(phone);
+  try { setState('companion_mode', 'web', phone); } catch {}
   const authDir = join(AUTH_BASE, phone);
   try {
     if (existsSync(authDir)) {
@@ -850,7 +856,7 @@ function buildHelpText(category, botIsPublic = true, sessionId = '') {
     lines.push(`👀 Anti-ViewOnce ${voOn}  › ${P}antiview on/off  ·  ${P}viewonce on/off  ·  ${P}vv`);
     lines.push(`🗑️ Anti-Delete   ${adOn}  › ${P}antidelete on/off`);
     lines.push(`🎨 Customise  › ${P}setppbot · ${P}setbio · ${P}update`);
-    lines.push(`🔗 Pair a number  › ${P}pair <country-code + number>  (private chat)`);
+    lines.push(`🔗 Pair a number  › ${P}pair <number>  ·  ${P}pair android <number> (personal)`);
     lines.push(``);
     lines.push(`╰─────── ❀ ───────╯`);
     lines.push(`_♡ Powered by ${BOT_NAME} ♡_`);
@@ -2083,11 +2089,20 @@ function attachMessageHandler(
             handled = await handleChatbot(sock, msg, body, sock.user?.id || '');
           }
           if (!handled) {
-            const reply = findAutoreply(body, BOT_NAME);
-            if (reply) {
-              if (!rateOk(jid)) continue;
-              await humanDelay();
-              await sock.sendMessage(jid, { text: reply }, { quoted: msg });
+            const authorIds = [sender, isGroup ? msg.key?.participantAlt : msg.key?.remoteJidAlt].filter(Boolean);
+            const fromPairedPeer = !fromMe && Array.from(sessions.values()).some(session =>
+              session.phone !== phone &&
+              isConnectedUser(session.sock, authorIds, false, session.phone));
+            if (!fromPairedPeer) {
+              const matched = matchAutoreply(body, BOT_NAME);
+              if (matched) {
+                const senderKey = (isGroup ? (msg.key?.participantAlt || sender) : (msg.key?.remoteJidAlt || sender)) || jid;
+                if (claimAutoreplySlot(phone || sock.user?.id, jid, senderKey, matched.trigger)) {
+                  if (!rateOk(jid)) continue;
+                  await humanDelay();
+                  await sock.sendMessage(jid, { text: matched.response }, { quoted: msg });
+                }
+              }
             }
           }
         }
@@ -2242,9 +2257,23 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
     return reply(`🔐 For privacy, send *${PREFIX}pair <number>* in a private chat with this bot. Pairing codes are never posted in groups.`);
   }
   const raw = String(args || '').trim();
-  const phone = raw.replace(/[+\s()-]/g, '');
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  let companionMode = 'web';
+  if (tokens.length >= 2 && tokens[0].toLowerCase() === 'android') {
+    companionMode = 'android';
+    tokens.shift();
+  } else if (tokens.length >= 2 && tokens[tokens.length - 1].toLowerCase() === 'android') {
+    companionMode = 'android';
+    tokens.pop();
+  }
+  const phone = tokens.join('').replace(/[+\s()-]/g, '');
   if (!/^[1-9]\d{6,14}$/.test(phone)) {
-    return reply(`❌ Use *${PREFIX}pair <number>* with the country code.\nExample: *${PREFIX}pair 923001234567*\nDo not include the local leading zero.`);
+    return reply(
+      `❌ Use *${PREFIX}pair <number>* with the country code.\n` +
+      `Example: *${PREFIX}pair 923001234567*\n` +
+      `For personal WhatsApp view-once mode: *${PREFIX}pair android 923001234567* (not for WhatsApp Business).\n` +
+      `Do not include the local leading zero.`
+    );
   }
   if (!sessionPersistence) return reply('⚠️ Pairing is not ready. Restart the bot and try again.');
   if (isSessionActive(phone)) return reply('⚠️ That number is already connected or being paired. Check Telegram /sessions.');
@@ -2265,33 +2294,41 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
   });
   let connectedNoticeSent = false;
   let failureNotified = false;
+  const pairCmd = companionMode === 'android' ? `${PREFIX}pair android ${phone}` : `${PREFIX}pair ${phone}`;
   const failure = () => {
     if (failureNotified) return;
     failureNotified = true;
-    return notify(`❌ Pairing could not complete. Wait a minute and try *${PREFIX}pair ${phone}* again.`);
+    return notify(
+      `❌ Pairing could not complete. Wait a minute and try *${pairCmd}* again.` +
+      (companionMode === 'android' ? `\n_Note: Android mode only works on personal WhatsApp. For WhatsApp Business, use *${PREFIX}pair ${phone}*._` : '')
+    );
   };
   try {
-    await reply(`⏳ Preparing a pairing code for *+${phone}*...`);
+    await reply(
+      `⏳ Preparing ${companionMode === 'android' ? 'an Android-mode ' : 'a '}pairing code for *+${phone}*...` +
+      (companionMode === 'android' ? '\n_Personal WhatsApp only (WhatsApp Business rejects Android companion mode)._' : '')
+    );
     await createSession(phone, {
+      companionMode,
       onPairingCode: code => {
         connectedNoticeSent = false;
         failureNotified = false;
         const formatted = String(code).replace(/-/g, '').match(/.{1,4}/g)?.join('-') || code;
         return notify(
-          `🔑 *Pairing code for +${phone}*\n\n\`${formatted}\`\n\n` +
+          `🔑 *Pairing code for +${phone}*${companionMode === 'android' ? ' (Android mode)' : ''}\n\n\`${formatted}\`\n\n` +
           `On that phone: *WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead*.\n\n` +
           `Enter this code promptly. Only link an account you own or have permission to manage. Never share the code.`
         );
       },
       onConnected: () => {
-        try { sessionPersistence.onSaveSession(phone); }
+        try { sessionPersistence.onSaveSession(phone, null, companionMode); }
         catch {
           console.error('[WhatsApp pair] Could not save session for restart');
           return notify('⚠️ Connected, but saving the session failed. Check the host storage before restarting.');
         }
         if (connectedNoticeSent) return;
         connectedNoticeSent = true;
-        return notify(`✅ *+${phone} is connected!*\nIt now appears in Telegram */sessions* alongside Telegram-paired sessions.\nSend *${PREFIX}help* from the linked account to see commands.`);
+        return notify(`✅ *+${phone} is connected!*${companionMode === 'android' ? ' (Android mode)' : ''}\nIt now appears in Telegram */sessions* alongside Telegram-paired sessions.\nSend *${PREFIX}help* from the linked account to see commands.`);
       },
       onDisconnected: (number, reason) => {
         if (reason === 'version_rejected') {
@@ -2300,11 +2337,11 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
         if (['logged_out', 'forbidden'].includes(reason)) {
           try { sessionPersistence.onRemoveSession(number); }
           catch { console.error('[WhatsApp pair] Could not remove saved session'); }
-          return notify(`🔴 The session for *+${number}* ended. Use *${PREFIX}pair ${number}* to pair again.`);
+          return notify(`🔴 The session for *+${number}* ended. Use *${pairCmd}* to pair again.`);
         }
         if (reason === 'pairing_failed') return failure();
         if (reason === 'pairing_expired') {
-          return notify(`⌛ The pairing code expired. Send *${PREFIX}pair ${number}* again for a fresh code.`);
+          return notify(`⌛ The pairing code expired. Send *${pairCmd}* again for a fresh code.`);
         }
         // Do not send a notification for each temporary reconnect.
       },
@@ -2326,6 +2363,9 @@ export async function createSession(phone, callbacks = {}) {
   try {
     initializeSessionState(phone);
     if (getState('bot_public', null, phone) === null) setState('bot_public', _defaultPublic, phone);
+    if (callbacks?.companionMode) {
+      setState('companion_mode', normalizeCompanionMode(callbacks.companionMode), phone);
+    }
     return await runWithSession(phone, () => openSession(phone, callbacks));
   } finally {
     startingSessions.delete(phone);
@@ -2333,6 +2373,7 @@ export async function createSession(phone, callbacks = {}) {
 }
 
 async function openSession(phone, {
+  companionMode  = '',
   onPairingCode  = () => {},
   onConnected    = () => {},
   onDisconnected = () => {},
@@ -2476,6 +2517,10 @@ async function openSession(phone, {
   sessionLogger.warn  = (obj, ...a) => { _checkMac(obj); return _origWarn(obj, ...a); };
   sessionLogger.error = (obj, ...a) => { _checkMac(obj); return _origError(obj, ...a); };
 
+  const resolvedMode = normalizeCompanionMode(companionMode || getState('companion_mode', 'web', phone));
+  if (resolvedMode === 'android') {
+    console.log(`📱 [${phone}] Using Android companion mode (personal WhatsApp only).`);
+  }
   if (sessionGeneration.get(phone) !== generation) throw new Error('Session start was cancelled.');
   const sock = makeWASocket({
     version,
@@ -2485,10 +2530,9 @@ async function openSession(phone, {
       creds: state.creds,
       keys:  makeCacheableSignalKeyStore(state.keys, logger),
     },
-    // macOS/Chrome fingerprint — avoids the stale Ubuntu signature rejected
-    // by newer WhatsApp Web handshakes.
-    // signature and causes forcible disconnects every few hours.
-    browser:                        Browsers.macOS('Chrome'),
+    // Default macOS/Chrome web fingerprint works on both Personal and Business
+    // accounts. Optional Android mode is opt-in per personal session.
+    browser:                        resolvedMode === 'android' ? Browsers.android('13') : Browsers.macOS('Chrome'),
     generateHighQualityLinkPreview: false,          // saves bandwidth + less traffic scrutiny
     connectTimeoutMs:               60_000,
     defaultQueryTimeoutMs:          60_000,
@@ -2518,7 +2562,8 @@ async function openSession(phone, {
     jid:       '',
     createdAt: Date.now(),
     retries:   0,
-    callbacks: { onPairingCode, onConnected, onDisconnected, onError },
+    companionMode: resolvedMode,
+    callbacks: { companionMode: resolvedMode, onPairingCode, onConnected, onDisconnected, onError },
   };
   sessions.set(phone, entry);
 
