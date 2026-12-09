@@ -1,321 +1,318 @@
 /**
- * TikTok Downloader
- *
- * Providers (in fallback order):
- *   1. Nexray TikTok downloader (api.nexray.eu.cc/downloader/tiktok)
- *   2. David Cyril TikTok V2 (apis.davidcyriltech.my.id/download/tiktokv2)
- *   3. David Cyril TikTok Downloader (apis.davidcyriltech.my.id/download/tiktok)
- *   4. TikWM /api fallback
- *
- * Commands:
- *   !tiktok <url>  — download TikTok video without watermark
- *   !tt <url>      — alias
+ * TikTok safe-v3: bounded disk download, one delivery at a time, no FFmpeg
+ * previews. Personal/Business pairing and all other commands stay unchanged.
  */
-
 import axios from 'axios';
-import { createWriteStream, mkdirSync, unlinkSync, statSync } from 'fs';
+import { createWriteStream, mkdirSync, unlinkSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { Readable, Transform } from 'stream';
+import { pipeline } from 'stream/promises';
+import { randomUUID } from 'crypto';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const TEMP_DIR = join(__dirname, '..', '..', 'temp');
-const MAX_VIDEO_BYTES = 48 * 1024 * 1024; // stay safely under WhatsApp's 50 MB limit
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TEMP_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'temp');
+const MB = 1024 * 1024;
+const MAX_VIDEO_BYTES = 48 * MB;
+const MIN_FREE_BYTES = 96 * MB;
+const DOCUMENT_THRESHOLD = 12 * MB;
+const BUILD = 'safe-v3';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+let activeDelivery = false;
 
 export const TT_APIS = [
   process.env.TIKTOK_API_URL,
   'https://api.nexray.eu.cc/downloader/tiktok',
   'https://apis.davidcyriltech.my.id/download/tiktokv2',
   'https://apis.davidcyriltech.my.id/download/tiktok',
-  'https://tikwm.com/api/',
+  'https://www.tikwm.com/api/',
 ].filter((value, index, values) => value && values.indexOf(value) === index);
 
-const NON_VIDEO_KEYS = new Set([
-  'author', 'music', 'music_info', 'audio', 'cover', 'origin_cover',
-  'ai_dynamic_cover', 'thumbnail', 'avatar', 'statistics', 'stats',
-]);
-
-function isLikelyVideoUrl(value) {
-  if (typeof value !== 'string') return false;
-  if (!/^(?:https?:\/\/|\/video\/)/i.test(value)) return false;
-  if (/\.(?:jpe?g|png|webp|gif|mp3|m4a|wav)(?:$|\?)/i.test(value)) return false;
-  return true;
+function failure(code, message, phase = '', status = null) {
+  return Object.assign(new Error(message), { code, phase, status });
+}
+function host(url) {
+  try { return new URL(url).hostname.toLowerCase(); } catch { return ''; }
+}
+function isTikwm(url) { return ['tikwm.com', 'www.tikwm.com'].includes(host(url)); }
+function providerName(endpoint) {
+  if (host(endpoint) === 'api.nexray.eu.cc') return 'nexray-tiktok';
+  if (host(endpoint) === 'apis.davidcyriltech.my.id') {
+    return new URL(endpoint).pathname.endsWith('tiktokv2') ? 'davidcyril-tiktokv2' : 'davidcyril-tiktok';
+  }
+  return isTikwm(endpoint) ? 'tikwm' : 'configured-provider';
+}
+function safeUnlink(filePath) {
+  if (filePath) { try { unlinkSync(filePath); } catch {} }
 }
 
-function resolveCandidateUrl(url, endpoint = '') {
-  if (typeof url === 'string' && url.startsWith('/') && endpoint.includes('tikwm.com')) {
-    return `https://www.tikwm.com${url}`;
-  }
-  return url;
-}
-
-export function getTikTokDownloadUrls(result, endpoint = '') {
-  if (!result || typeof result !== 'object') return [];
-  const found = [];
-  const add = url => {
-    if (!isLikelyVideoUrl(url)) return;
-    const resolved = resolveCandidateUrl(url, endpoint);
-    if (!found.includes(resolved)) found.push(resolved);
-  };
-
-  // Nexray puts HD/SD under result.alternatives and default video under result.data
-  if (result.alternatives && typeof result.alternatives === 'object') {
-    add(result.alternatives.hd);
-    add(result.alternatives.sd);
-    add(result.alternatives.nowm);
-  }
-
-  const preferredKeys = [
-    'nowm', 'no_watermark', 'noWatermark', 'nowatermark',
-    'hdplay', 'hdPlay', 'hd', 'video_no_watermark', 'videoUrl',
-    'download_url', 'downloadUrl', 'video', 'play', 'sd', 'data', 'url',
-  ];
-  for (const key of preferredKeys) {
-    const val = result[key];
-    if (typeof val === 'string') add(val);
-    else if (val && typeof val === 'object' && !Array.isArray(val) && !NON_VIDEO_KEYS.has(key)) {
-      for (const nested of getTikTokDownloadUrls(val, endpoint)) add(nested);
-    }
-  }
-
-  if (Array.isArray(result)) {
-    for (const item of result) {
-      if (typeof item === 'string') add(item);
-      else for (const nested of getTikTokDownloadUrls(item, endpoint)) add(nested);
-    }
-  } else {
-    for (const [key, value] of Object.entries(result)) {
-      if (NON_VIDEO_KEYS.has(key) || preferredKeys.includes(key)) continue;
-      if (value && typeof value === 'object') {
-        for (const nested of getTikTokDownloadUrls(value, endpoint)) add(nested);
+// cgroup usage includes other sessions/processes and file cache, unlike this
+// worker's RSS. Failure to read it is not treated as evidence of free memory.
+export function getTikTokMemoryStatus(read = readFileSync, runtime = process) {
+  const rssBytes = runtime.memoryUsage().rss;
+  for (const [limitFile, usedFile] of [
+    ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'],
+    ['/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes'],
+  ]) {
+    try {
+      const limit = Number(String(read(limitFile, 'utf8')).trim());
+      const used = Number(String(read(usedFile, 'utf8')).trim());
+      if (Number.isFinite(limit) && limit > 0 && limit < 2 ** 60 && Number.isFinite(used) && used >= 0) {
+        return { rssBytes, limitBytes: limit, freeBytes: Math.max(0, limit - used) };
       }
+    } catch {}
+  }
+  const available = runtime.availableMemory?.();
+  return { rssBytes, limitBytes: null,
+    freeBytes: Number.isFinite(available) && available >= 0 ? available : null };
+}
+function checkMemory() {
+  const status = getTikTokMemoryStatus();
+  if (status.freeBytes !== null && status.freeBytes < MIN_FREE_BYTES) {
+    throw failure('TT_MEMORY', 'Host memory is low; TikTok was stopped safely. Try after other jobs finish.');
+  }
+  return status;
+}
+
+const SKIP = new Set(['author', 'music', 'music_info', 'audio', 'cover', 'origin_cover',
+  'ai_dynamic_cover', 'thumbnail', 'avatar', 'statistics', 'stats', 'images', 'wmplay']);
+export function getTikTokDownloadUrls(result, endpoint = '') {
+  const found = [], seen = new Set();
+  function add(value) {
+    if (typeof value !== 'string') return;
+    if (value.startsWith('/video/') && isTikwm(endpoint)) value = new URL(value, 'https://www.tikwm.com').href;
+    let parsed;
+    try { parsed = new URL(value); } catch { return; }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return;
+    if (parsed.hostname === 'tiktok.com' || parsed.hostname.endsWith('.tiktok.com')) return;
+    if (/\.(jpe?g|png|webp|gif|mp3|m4a|wav)$/i.test(parsed.pathname)) return;
+    if (!found.includes(parsed.href) && found.length < 6) found.push(parsed.href);
+  }
+  function walk(value, depth = 0) {
+    if (!value || typeof value !== 'object' || depth > 5 || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 12)) typeof item === 'string' ? add(item) : walk(item, depth + 1);
+      return;
+    }
+    // Standard definition first: never require a larger HD variant to succeed.
+    add(value.alternatives?.sd);
+    add(value.data);
+    const keys = ['nowm', 'no_watermark', 'noWatermark', 'nowatermark', 'play', 'sd',
+      'video_no_watermark', 'videoUrl', 'download_url', 'downloadUrl', 'video', 'url',
+      'hdplay', 'hdPlay', 'hd'];
+    for (const key of keys) {
+      typeof value[key] === 'string' ? add(value[key]) : walk(value[key], depth + 1);
+    }
+    add(value.alternatives?.hd);
+    for (const [key, nested] of Object.entries(value)) {
+      if (!SKIP.has(key) && !keys.includes(key)) walk(nested, depth + 1);
     }
   }
-
+  walk(result);
   return found;
 }
 
-function extractResult(data) {
-  const candidate = data?.result ?? data?.results ?? data?.data ?? data?.response ?? data;
-  return candidate && typeof candidate === 'object' ? candidate : null;
+function normalizeError(error, phase) {
+  error?.response?.data?.destroy?.();
+  if (error?.code?.startsWith('TT_')) return error;
+  const status = Number(error?.response?.status) || null;
+  if (['ENOSPC', 'EDQUOT', 'EACCES', 'EROFS'].includes(error?.code)) {
+    return failure('TT_STORAGE', 'Cannot write TikTok temporary files; check available disk space and permissions.', phase);
+  }
+  if (status) return failure('TT_HTTP', `HTTP ${status}`, phase, status);
+  if (['ECONNABORTED', 'ETIMEDOUT', 'ERR_CANCELED', 'ABORT_ERR'].includes(error?.code)) {
+    return failure('TT_TIMEOUT', 'Request timed out', phase);
+  }
+  return failure('TT_NETWORK', 'Network or stream failed', phase);
 }
-
-function isBadHead(buf) {
-  const head = buf.subarray(0, 64).toString('utf8').trim().toLowerCase();
-  return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('{');
-}
-
-function isBadContentType(contentType = '') {
-  const ct = String(contentType || '').toLowerCase();
-  return ct.includes('text/html') || ct.includes('application/json') || ct.startsWith('image/');
-}
-
-function isValidVideoBuffer(buf, contentType = '') {
-  if (!Buffer.isBuffer(buf) || buf.length < 1024) return false;
-  if (isBadContentType(contentType)) return false;
-  if (isBadHead(buf)) return false;
-  return true;
-}
-
-function safeUnlink(filePath) {
-  if (!filePath) return;
-  try { unlinkSync(filePath); } catch {}
-}
-
-async function streamVideoToTempFile(videoUrl, http, endpoint = '') {
-  mkdirSync(TEMP_DIR, { recursive: true });
-  const filePath = join(TEMP_DIR, `tiktok-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`);
-  const headers = {
-    'User-Agent': BROWSER_UA,
-    ...(endpoint.includes('tikwm.com') ? { Referer: 'https://www.tikwm.com/' } : {}),
+function headersFor(endpoint, api = false) {
+  return { 'User-Agent': UA, 'Accept-Encoding': 'identity',
+    Accept: api ? 'application/json, text/plain, */*' : 'video/mp4,application/octet-stream;q=0.9,*/*;q=0.5',
+    Referer: isTikwm(endpoint) ? 'https://www.tikwm.com/' : 'https://www.tiktok.com/',
   };
-
-  const res = await http.get(videoUrl, {
-    responseType: 'stream',
-    timeout: 120_000,
-    maxContentLength: MAX_VIDEO_BYTES,
-    maxBodyLength: MAX_VIDEO_BYTES,
-    headers,
-  });
-
-  const contentType = res.headers?.['content-type'] || '';
-  if (isBadContentType(contentType)) {
-    res.data?.destroy?.();
-    throw new Error('Downloaded file is not a valid video');
-  }
-  const declaredLen = Number(res.headers?.['content-length'] || 0);
-  if (declaredLen > MAX_VIDEO_BYTES) {
-    res.data?.destroy?.();
-    const err = new Error(`File too large (${(declaredLen / 1024 / 1024).toFixed(1)} MB)`);
-    err.tooLarge = true;
-    throw err;
-  }
-
-  // Support both Node Readable streams (real axios) and Buffer/Uint8Array (unit tests)
-  if (!res.data || typeof res.data.pipe !== 'function') {
-    const buf = Buffer.from(res.data || []);
-    if (buf.length > MAX_VIDEO_BYTES) {
-      const err = new Error(`File too large (${(buf.length / 1024 / 1024).toFixed(1)} MB)`);
-      err.tooLarge = true;
-      throw err;
-    }
-    if (!isValidVideoBuffer(buf, contentType)) {
-      throw new Error('Downloaded file is not a valid video');
-    }
-    return { buffer: buf, sizeBytes: buf.length, filePath: null };
-  }
-
-  let total = 0;
-  let checkedHead = false;
-  try {
-    await new Promise((resolve, reject) => {
-      const out = createWriteStream(filePath);
-      const fail = err => {
-        res.data.destroy?.();
-        out.destroy();
-        reject(err);
-      };
-      res.data.on('data', chunk => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (!checkedHead) {
-          checkedHead = true;
-          if (isBadHead(buf)) return fail(new Error('Downloaded file is not a valid video'));
-        }
-        total += buf.length;
-        if (total > MAX_VIDEO_BYTES) {
-          const err = new Error(`File too large (> ${(MAX_VIDEO_BYTES / 1024 / 1024).toFixed(0)} MB)`);
-          err.tooLarge = true;
-          return fail(err);
-        }
-      });
-      res.data.on('error', fail);
-      out.on('error', fail);
-      out.on('finish', resolve);
-      res.data.pipe(out);
-    });
-
-    const finalSize = statSync(filePath).size;
-    if (finalSize < 1024) {
-      throw new Error('Downloaded file is not a valid video');
-    }
-    return { filePath, sizeBytes: finalSize, buffer: null };
-  } catch (err) {
-    safeUnlink(filePath);
-    throw err;
-  }
 }
 
-function providerName(endpoint) {
-  if (endpoint.includes('nexray')) return 'nexray-tiktok';
-  if (endpoint.includes('davidcyril')) return `davidcyril-${endpoint.split('/').pop() || 'tiktok'}`;
-  if (endpoint.includes('tikwm.com')) return 'tikwm';
-  return endpoint.split('/').pop() || 'provider';
-}
-
-export async function fetchTikTokVideo(url, http = axios, endpoints = TT_APIS) {
-  const errors = [];
-  for (const endpoint of endpoints) {
-    const name = providerName(endpoint);
+async function requestMetadata(endpoint, url, http, signal) {
+  // The canonical www endpoint and normal form POST are public TikWM API
+  // methods. Neither is guaranteed to work on a host that the service blocks.
+  const variants = isTikwm(endpoint)
+    ? [{ url: 'https://www.tikwm.com/api/', method: 'get' },
+      { url: 'https://www.tikwm.com/api/', method: 'post' },
+      { url: 'https://tikwm.com/api/', method: 'get' }]
+    : [{ url: endpoint, method: 'get' }];
+  let last;
+  for (const variant of variants) {
+    if (signal.aborted) throw failure('TT_TIMEOUT', 'Request timed out', 'api');
     try {
-      const isTikwm = endpoint.includes('tikwm.com');
-      const params = isTikwm ? { url, hd: 1 } : { url };
-      const headers = {
-        'User-Agent': BROWSER_UA,
-        Accept: 'application/json, text/plain, */*',
-        ...(isTikwm ? { Referer: 'https://www.tikwm.com/', Origin: 'https://www.tikwm.com' } : {}),
-      };
-      const { data } = await http.get(endpoint, {
-        params,
-        timeout: 30_000,
-        headers,
-      });
-      if (data?.success === false || data?.status === false || (typeof data?.code === 'number' && data.code !== 0)) {
-        throw new Error(data?.msg || data?.message || 'API returned an error');
+      checkMemory();
+      const params = isTikwm(endpoint) ? { url, hd: 0 } : { url };
+      const options = { timeout: 12_000, maxContentLength: MB, maxBodyLength: MB,
+        maxRedirects: 4, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+        headers: headersFor(endpoint, true) };
+      let response;
+      if (variant.method === 'post') {
+        if (typeof http.post !== 'function') continue;
+        options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        response = await http.post(variant.url, new URLSearchParams(params).toString(), options);
+      } else response = await http.get(variant.url, { ...options, params });
+      const data = response.data;
+      if (!data || typeof data !== 'object' || data.success === false || data.status === false ||
+          (data.code !== undefined && Number(data.code) !== 0)) {
+        throw failure('TT_API', 'API returned no usable result', 'api');
       }
-      const result = extractResult(data);
+      const result = data.result ?? data.results ?? data.data ?? data.response ?? data;
       const candidates = getTikTokDownloadUrls(result, endpoint);
-      if (!candidates.length) throw new Error('API returned no video URL');
+      if (!candidates.length) throw failure('TT_EMPTY', 'API returned no video URL', 'api');
+      return { result, candidates };
+    } catch (error) {
+      last = normalizeError(error, 'api');
+      if (['TT_MEMORY', 'TT_STORAGE'].includes(last.code)) throw last;
+    }
+  }
+  throw last || failure('TT_API', 'API returned no usable result', 'api');
+}
 
-      let lastDlErr = null;
+async function streamVideoToTempFile(videoUrl, http, endpoint, signal, maxBytes) {
+  checkMemory();
+  let source;
+  const filePath = join(TEMP_DIR, `tiktok-${randomUUID()}.mp4`);
+  try {
+    const response = await http.get(videoUrl, {
+      responseType: 'stream', timeout: 45_000, maxContentLength: maxBytes,
+      maxBodyLength: maxBytes, maxRedirects: 4, decompress: false,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+      headers: headersFor(endpoint),
+    });
+    source = response.data;
+    const type = String(response.headers?.['content-type'] || '').toLowerCase();
+    if (/text\/|json|image\/|audio\//.test(type)) throw failure('TT_INVALID', 'Media server returned a page instead of an MP4', 'media');
+    const declared = Number(response.headers?.['content-length'] || 0);
+    if (declared > maxBytes) throw failure('TT_SIZE', 'Video exceeds the 48 MB safety limit', 'media');
+    // Some adapters return a Buffer even for stream requests. Do not copy it.
+    if (Buffer.isBuffer(source) || source instanceof Uint8Array) source = Readable.from([source]);
+    if (!source || typeof source.pipe !== 'function') throw failure('TT_INVALID', 'No media stream returned', 'media');
+    mkdirSync(TEMP_DIR, { recursive: true });
+    let bytes = 0, prefix = Buffer.alloc(0), checked = false, nextMemoryCheck = 4 * MB;
+    const validator = new Transform({
+      transform(chunk, _encoding, done) {
+        try {
+          bytes += chunk.length;
+          if (bytes > maxBytes) throw failure('TT_SIZE', 'Video exceeds the 48 MB safety limit', 'media');
+          if (!checked) {
+            prefix = Buffer.concat([prefix, chunk.subarray(0, Math.max(0, 12 - prefix.length))]);
+            if (prefix.length === 12) {
+              if (prefix.subarray(4, 8).toString('ascii') !== 'ftyp') {
+                throw failure('TT_INVALID', 'Media server returned invalid MP4 bytes', 'media');
+              }
+              checked = true;
+            }
+          }
+          if (bytes >= nextMemoryCheck) { checkMemory(); nextMemoryCheck = bytes + 4 * MB; }
+          done(null, chunk);
+        } catch (error) { done(error); }
+      },
+      flush(done) {
+        done(!checked || bytes < 1024 || (declared > 0 && bytes !== declared)
+          ? failure('TT_TRUNCATED', 'Incomplete video download', 'media') : null);
+      },
+    });
+    // pipeline handles backpressure, aborted responses and premature close,
+    // and waits for file handles to close before cleanup or another provider.
+    await pipeline(source, validator, createWriteStream(filePath, { flags: 'wx' }), { signal });
+    return { filePath, sizeBytes: bytes, buffer: null };
+  } catch (error) {
+    source?.destroy?.();
+    safeUnlink(filePath);
+    throw normalizeError(error, 'media');
+  }
+}
+
+export async function fetchTikTokVideo(url, http = axios, endpoints = TT_APIS, { maxBytes = MAX_VIDEO_BYTES } = {}) {
+  const attempts = [], signal = AbortSignal.timeout(150_000);
+  for (const endpoint of endpoints) {
+    const provider = providerName(endpoint);
+    let phase = 'api';
+    try {
+      const { result, candidates } = await requestMetadata(endpoint, url, http, signal);
+      let last;
+      phase = 'media';
       for (const videoUrl of candidates) {
         try {
-          const downloaded = await streamVideoToTempFile(videoUrl, http, endpoint);
-          return { result, videoUrl, ...downloaded, endpoint, provider: name };
-        } catch (dlErr) {
-          lastDlErr = dlErr;
-          if (dlErr.tooLarge) break;
+          const downloaded = await streamVideoToTempFile(videoUrl, http, endpoint, signal, Math.min(maxBytes, MAX_VIDEO_BYTES));
+          return { result, videoUrl, ...downloaded, endpoint, provider };
+        } catch (error) {
+          last = error;
+          if (['TT_MEMORY', 'TT_STORAGE'].includes(error.code)) throw error;
+          if (signal.aborted) break;
+          // Try smaller alternate variants even when the first is too large.
         }
       }
-      throw lastDlErr || new Error('Video download failed');
+      throw last || failure('TT_EMPTY', 'No video could be downloaded', phase);
     } catch (error) {
-      errors.push(`${name}: ${error?.message || error}`);
-      console.warn(`[TIKTOK] ${name} failed: ${error?.message || error}`);
+      const reason = normalizeError(error, phase);
+      if (['TT_MEMORY', 'TT_STORAGE'].includes(reason.code)) throw reason;
+      attempts.push({ provider, phase: reason.phase || phase, message: reason.message, status: reason.status });
+      console.warn(`[TIKTOK ${BUILD}] ${provider} ${reason.phase || phase}: ${reason.message}`);
+      if (signal.aborted) break;
     }
   }
-  throw new Error(`TikTok providers failed (${errors.join(' | ')})`);
+  throw Object.assign(failure('TT_PROVIDERS', 'All TikTok providers failed'), { attempts });
 }
 
-function cleanStat(value) {
-  if (value === null || value === undefined) return '';
-  const text = String(value).trim();
-  if (!text || /^n\/a$/i.test(text)) return '';
-  return text;
-}
-
-export async function handleTiktok(sock, msg, args) {
-  const jid = msg.key.remoteJid;
-  const url = (args || '').trim();
-
-  if (!url) {
-    return sock.sendMessage(jid, {
-      text:
-        `❌ *Usage:* !tiktok <tiktok link>\n\n` +
-        `Example:\n` +
-        `!tiktok https://vt.tiktok.com/ZSeJ7P56G/\n\n` +
-        `Supports: TikTok videos (no watermark)`,
-    }, { quoted: msg });
-  }
-
-  if (!/tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com/i.test(url)) {
-    return sock.sendMessage(jid, {
-      text: `❌ *Invalid URL.*\nPlease send a valid TikTok link.\n\nExample: https://vt.tiktok.com/ZSeJ7P56G/`,
-    }, { quoted: msg });
-  }
-
-  await sock.sendMessage(jid, { text: `⬇️ *Downloading TikTok video...*\n_Please wait..._` }, { quoted: msg });
-
-  let tempFile = null;
+function validInput(value) {
   try {
-    const { result: r, filePath, buffer, sizeBytes, provider } = await fetchTikTokVideo(url);
-    tempFile = filePath;
-    console.log(`[TIKTOK] downloaded via ${provider} (${(sizeBytes / 1024 / 1024).toFixed(1)} MB)`);
-    const title = r.title || r.desc || r.description || r.caption || 'TikTok Video';
-    const author = r.author?.nickname || r.author?.unique_id || r.author?.uniqueId ||
-      r.nickname || r.username || '';
-    const likes = cleanStat(r.digg_count ?? r.like_count ?? r.likes ?? r.stats?.likes ?? r.statistics?.likeCount);
-    const plays = cleanStat(r.play_count ?? r.plays ?? r.stats?.plays ?? r.statistics?.playCount);
-    const rawDuration = cleanStat(r.duration ?? r.video?.duration);
-    const duration = rawDuration ? (/^\d+$/.test(rawDuration) ? `${rawDuration}s` : rawDuration) : '';
+    const url = new URL(String(value || '').trim());
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        !(url.hostname === 'tiktok.com' || url.hostname.endsWith('.tiktok.com'))) return null;
+    url.hash = '';
+    return url.href;
+  } catch { return null; }
+}
+function describeFailure(error) {
+  if (error.code === 'TT_MEMORY' || error.code === 'TT_STORAGE') return error.message;
+  if (error.code === 'TT_PROVIDERS') {
+    const detail = error.attempts.map(item => `${item.provider} ${item.phase}: ${item.message}`).join('\n');
+    return `${detail}\n\nProviders may be unavailable or block this host. This does not prove the TikTok link is invalid.`;
+  }
+  return 'Video upload failed after downloading. Check the WhatsApp connection and available host memory.';
+}
 
-    const sizeMb = (sizeBytes / 1024 / 1024).toFixed(1);
-    let caption = `🎵 *${title}*`;
-    if (author) caption += `\n👤 @${author}`;
-    if (duration) caption += `  ⏱️ ${duration}`;
-    if (plays) caption += `\n▶️ ${plays} plays`;
-    if (likes) caption += `  ❤️ ${likes} likes`;
-    caption += `\n📦 ${sizeMb} MB  ·  _No watermark_ ✅`;
-
+export async function handleTiktok(sock, msg, args, { http = axios, endpoints = TT_APIS } = {}) {
+  const jid = msg.key.remoteJid, url = validInput(args);
+  if (!url) return sock.sendMessage(jid, { text: '❌ Send a valid TikTok link with !tiktok or !tt.' }, { quoted: msg });
+  if (activeDelivery) return sock.sendMessage(jid, {
+    text: '⏳ Another TikTok download/upload is running. Please try again when it finishes.',
+  }, { quoted: msg });
+  // Reserve before any await and hold through upload + cleanup, across accounts.
+  activeDelivery = true;
+  let tempFile;
+  try {
+    const memory = checkMemory();
+    console.log(`[TIKTOK ${BUILD}] starting; RSS=${Math.round(memory.rssBytes / MB)}MB; free=${memory.freeBytes === null ? 'unknown' : Math.round(memory.freeBytes / MB) + 'MB'}`);
+    await sock.sendMessage(jid, { text: `⬇️ *Downloading TikTok video…* (${BUILD})\nStandard quality • one job at a time • no preview processing` }, { quoted: msg });
+    const downloaded = await fetchTikTokVideo(url, http, endpoints);
+    tempFile = downloaded.filePath;
+    checkMemory();
+    const r = downloaded.result;
+    const title = String(r.title || r.desc || r.description || 'TikTok Video').slice(0, 1500);
+    const caption = `🎵 *${title}*\n📦 ${(downloaded.sizeBytes / MB).toFixed(1)} MB`;
+    const media = { url: tempFile };
+    const asDocument = downloaded.sizeBytes >= DOCUMENT_THRESHOLD;
+    // Explicitly supply an empty thumbnail: Baileys otherwise starts FFmpeg
+    // even for local files. Large files are delivered as MP4 documents.
     await sock.sendMessage(jid, {
-      video: filePath ? { url: filePath } : buffer,
-      caption,
-      mimetype: 'video/mp4',
-    }, { quoted: msg });
-  } catch (err) {
-    console.error('[TIKTOK] error:', err.message);
+      ...(asDocument ? { document: media, fileName: 'TikTok.mp4' } : { video: media }),
+      mimetype: 'video/mp4', jpegThumbnail: Buffer.alloc(0),
+      caption: caption + (asDocument ? '\nSent as a video file to reduce processing.' : ''),
+    }, { quoted: msg, mediaUploadTimeoutMs: 60_000 });
+    console.log(`[TIKTOK ${BUILD}] delivered ${downloaded.sizeBytes} bytes via ${downloaded.provider}`);
+  } catch (error) {
+    console.warn(`[TIKTOK ${BUILD}] ${error.code?.startsWith('TT_') ? error.code : 'TT_UPLOAD'}`);
     await sock.sendMessage(jid, {
-      text: `❌ *Download failed.*\n_${err.message}_\n\nMake sure the link is a valid TikTok URL and try again.`,
+      text: `❌ *TikTok download/delivery failed* (${BUILD})\n${describeFailure(error)}`,
     }, { quoted: msg });
   } finally {
     safeUnlink(tempFile);
+    activeDelivery = false;
   }
 }
