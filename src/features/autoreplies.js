@@ -141,6 +141,18 @@ export function claimAutoreplySlot(sessionScope, chatJid, senderId, trigger, now
   return true;
 }
 
+export function pruneAutoReplyHistory({ aggressive = false } = {}) {
+  const before = sentHistory.size;
+  const cutoff = Date.now() - AUTOREPLY_COOLDOWN_MS;
+  for (const [k, ts] of sentHistory) {
+    if (ts < cutoff) sentHistory.delete(k);
+  }
+  if (aggressive) {
+    while (sentHistory.size > 500) sentHistory.delete(sentHistory.keys().next().value);
+  }
+  return Math.max(0, before - sentHistory.size);
+}
+
 export function findAutoreply(messageText, botName) {
   return matchAutoreply(messageText, botName)?.response || null;
 }

@@ -41,6 +41,19 @@ function finishStatusHandling(token) {
   handledStatuses.set(token, Date.now());
 }
 
+export function pruneAutoStatusCache({ aggressive = false } = {}) {
+  const before = handledStatuses.size;
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  for (const [seenToken, timestamp] of handledStatuses) {
+    if (timestamp < cutoff) handledStatuses.delete(seenToken);
+  }
+  const cap = aggressive ? 500 : 1500;
+  while (handledStatuses.size > cap) {
+    handledStatuses.delete(handledStatuses.keys().next().value);
+  }
+  return Math.max(0, before - handledStatuses.size);
+}
+
 export function isAutoStatusViewEnabled()  { return getState(KEY_VIEW,  false); }
 export function isAutoStatusReplyEnabled() { return getState(KEY_REPLY, false); }
 export function isAutoStatusReactionEnabled() { return getState(KEY_REACT, false); }

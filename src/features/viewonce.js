@@ -164,6 +164,16 @@ function pruneOriginals() {
   for (const [key, at] of capturedIds) if (at < cutoff) capturedIds.delete(key);
 }
 
+export function pruneViewOnceCache({ aggressive = false } = {}) {
+  const before = originals.size + capturedIds.size;
+  pruneOriginals();
+  if (aggressive) {
+    while (originals.size > 64) originals.delete(originals.keys().next().value);
+    while (capturedIds.size > 128) capturedIds.delete(capturedIds.keys().next().value);
+  }
+  return Math.max(0, before - (originals.size + capturedIds.size));
+}
+
 export function cacheViewOnceMessage(sock, msg) {
   const message = extractVoMsg(msg?.message, msg?.key?.isViewOnce === true);
   const scope = scopeFor(sock);

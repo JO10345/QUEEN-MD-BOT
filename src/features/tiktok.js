@@ -1,7 +1,7 @@
 /**
- * TikTok safe-v4: bounded disk download, one delivery at a time, no FFmpeg
- * previews, reclaimable-cache-aware memory guard. Personal/Business pairing
- * and all other commands stay unchanged.
+ * TikTok safe-v5: bounded disk download, one delivery at a time, no FFmpeg
+ * previews, reclaimable-cache-aware memory guard, and Siputzx + Nexray +
+ * David Cyril + TikWM fallback chain.
  */
 import axios from 'axios';
 import { createWriteStream, mkdirSync, unlinkSync, readFileSync } from 'fs';
@@ -16,7 +16,7 @@ const MB = 1024 * 1024;
 const MAX_VIDEO_BYTES = 48 * MB;
 const DEFAULT_MIN_FREE_MB = 24;
 const DOCUMENT_THRESHOLD = 12 * MB;
-const BUILD = 'safe-v4';
+const BUILD = 'safe-v5';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 let activeDelivery = false;
 
@@ -31,6 +31,7 @@ export const TT_APIS = [
   'https://api.nexray.eu.cc/downloader/tiktok',
   'https://apis.davidcyriltech.my.id/download/tiktokv2',
   'https://apis.davidcyriltech.my.id/download/tiktok',
+  'https://api.siputzx.my.id/api/d/tiktok',
   'https://www.tikwm.com/api/',
 ].filter((value, index, values) => value && values.indexOf(value) === index);
 
@@ -42,6 +43,7 @@ function host(url) {
 }
 function isTikwm(url) { return ['tikwm.com', 'www.tikwm.com'].includes(host(url)); }
 function providerName(endpoint) {
+  if (host(endpoint) === 'api.siputzx.my.id') return 'siputzx-tiktok';
   if (host(endpoint) === 'api.nexray.eu.cc') return 'nexray-tiktok';
   if (host(endpoint) === 'apis.davidcyriltech.my.id') {
     return new URL(endpoint).pathname.endsWith('tiktokv2') ? 'davidcyril-tiktokv2' : 'davidcyril-tiktok';
@@ -179,8 +181,8 @@ async function requestMetadata(endpoint, url, http, signal) {
     try {
       checkMemory();
       const params = isTikwm(endpoint) ? { url, hd: 0 } : { url };
-      const options = { timeout: 12_000, maxContentLength: MB, maxBodyLength: MB,
-        maxRedirects: 4, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+      const options = { timeout: 15_000, maxContentLength: MB, maxBodyLength: MB,
+        maxRedirects: 4, signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         headers: headersFor(endpoint, true) };
       let response;
       if (variant.method === 'post') {

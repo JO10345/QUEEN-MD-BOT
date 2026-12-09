@@ -134,6 +134,29 @@ function trim() {
   }
 }
 
+export function pruneAntiDeleteCache({ aggressive = false } = {}) {
+  const beforeEntries = cache.size;
+  const beforeAudio = cachedAudioBytes;
+  trim();
+  if (aggressive) {
+    for (const [, entry] of cache) {
+      if (entry.mediaBuffer) {
+        cachedAudioBytes = Math.max(0, cachedAudioBytes - entry.mediaBuffer.length);
+        delete entry.mediaBuffer;
+      }
+    }
+    const target = 250;
+    if (cache.size > target) {
+      const oldest = Array.from(cache.keys()).slice(0, cache.size - target);
+      for (const id of oldest) removeCacheEntry(id);
+    }
+  }
+  return {
+    entriesRemoved: Math.max(0, beforeEntries - cache.size),
+    audioBytesFreed: Math.max(0, beforeAudio - cachedAudioBytes),
+  };
+}
+
 function advertisedMediaSize(media) {
   const raw = media?.fileLength;
   if (raw == null) return null;

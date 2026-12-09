@@ -36,8 +36,10 @@ export function jidIdentity(jid) {
 }
 
 const histories = new Map();
+const historyTimestamps = new Map();
 const inflight  = new Set();
 const HISTORY_MAX_SENDERS = 200;
+const HISTORY_TTL_MS = 6 * 60 * 60 * 1000;
 
 function pruneHistories() {
   if (histories.size > HISTORY_MAX_SENDERS) {
@@ -46,8 +48,27 @@ function pruneHistories() {
     for (const key of histories.keys()) {
       if (i++ >= toDelete) break;
       histories.delete(key);
+      historyTimestamps.delete(key);
     }
   }
+}
+
+export function pruneChatbotHistories({ aggressive = false } = {}) {
+  const before = histories.size;
+  const cutoff = Date.now() - (aggressive ? 60 * 60 * 1000 : HISTORY_TTL_MS);
+  for (const [key, at] of historyTimestamps) {
+    if (at < cutoff) {
+      histories.delete(key);
+      historyTimestamps.delete(key);
+    }
+  }
+  const cap = aggressive ? 50 : HISTORY_MAX_SENDERS;
+  while (histories.size > cap) {
+    const oldest = histories.keys().next().value;
+    histories.delete(oldest);
+    historyTimestamps.delete(oldest);
+  }
+  return Math.max(0, before - histories.size);
 }
 
 export function isChatbotPmEnabled()    { return getState('chatbot_pm', process.env.CHATBOT_PM_ENABLED === 'true'); }
@@ -143,7 +164,9 @@ export async function handleChatbot(sock, msg, body, botJid) {
     history.push({ role: 'user', content: cleanBody });
     history.push({ role: 'assistant', content: reply });
     if (history.length > histLimit * 2) history = history.slice(-histLimit * 2);
+    histories.delete(historyKey);
     histories.set(historyKey, history);
+    historyTimestamps.set(historyKey, Date.now());
     pruneHistories();
 
     await typingFinishDelay(reply);
@@ -182,6 +205,9 @@ export function clearChatbotHistory(sender) {
   const session = getSessionId();
   for (const key of histories.keys()) {
     if (session && !key.startsWith(`${session}|`)) continue;
-    if (!sender || key.endsWith(`|${sender}`)) histories.delete(key);
+    if (!sender || key.endsWith(`|${sender}`)) {
+      histories.delete(key);
+      historyTimestamps.delete(key);
+    }
   }
 }

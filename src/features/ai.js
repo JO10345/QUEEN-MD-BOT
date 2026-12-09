@@ -1,7 +1,20 @@
 import { getAssistantReply } from './ai-client.js';
 import { getSessionId } from './state.js';
 
-const histories = new Map(); // sender → message history
+const histories = new Map(); // sender → { messages, at }
+const HISTORY_MAX_SENDERS = 150;
+const HISTORY_TTL_MS = 6 * 60 * 60 * 1000;
+
+export function pruneAIHistories({ aggressive = false } = {}) {
+  const before = histories.size;
+  const cutoff = Date.now() - (aggressive ? 60 * 60 * 1000 : HISTORY_TTL_MS);
+  for (const [key, entry] of histories) {
+    if (!entry?.at || entry.at < cutoff) histories.delete(key);
+  }
+  const cap = aggressive ? 50 : HISTORY_MAX_SENDERS;
+  while (histories.size > cap) histories.delete(histories.keys().next().value);
+  return Math.max(0, before - histories.size);
+}
 
 export async function handleAI(sock, msg, text) {
   const jid     = msg.key.remoteJid;
@@ -11,7 +24,7 @@ export async function handleAI(sock, msg, text) {
 
   try {
     const key = `${getSessionId() || sock.user?.id || ''}|${jid}|${sender}`;
-    const history = histories.get(key) || [];
+    const history = [...(histories.get(key)?.messages || [])];
 
     await sock.sendMessage(jid, { react: { text: '🤔', key: msg.key } });
 
@@ -23,7 +36,9 @@ export async function handleAI(sock, msg, text) {
 
     history.push({ role: 'user', content: text });
     history.push({ role: 'assistant', content: reply });
-    histories.set(key, history.slice(-limit));
+    histories.delete(key);
+    histories.set(key, { messages: history.slice(-limit), at: Date.now() });
+    if (histories.size > HISTORY_MAX_SENDERS) pruneAIHistories();
 
     await sock.sendMessage(jid, {
       text: `🤖 *${botName}*\n\n${reply}`,
