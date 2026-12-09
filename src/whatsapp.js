@@ -52,9 +52,9 @@ import { handleMediafire }          from './features/mediafire.js';
 import { handleTelesticker }        from './features/telesticker.js';
 import { handleYouTube, handleYtDl, handleYtSearch } from './features/youtube.js';
 import { handleWeather }            from './features/weather.js';
-import { handleAI, clearAIHistory } from './features/ai.js';
+import { handleAI, clearAIHistory, pruneAIHistories } from './features/ai.js';
 import { handleGemini }             from './features/gemini.js';
-import { matchAutoreply, claimAutoreplySlot } from './features/autoreplies.js';
+import { matchAutoreply, claimAutoreplySlot, pruneAutoReplyHistory } from './features/autoreplies.js';
 import {
   applyBotCustomization,
   setBotImage,
@@ -80,6 +80,7 @@ import {
   setChatbotPm,
   setChatbotGroup,
   clearChatbotHistory,
+  pruneChatbotHistories,
 } from './features/chatbot.js';
 import { handleUpdate } from './features/update.js';
 import {
@@ -135,6 +136,7 @@ import {
   isAutoStatusViewEnabled,
   isAutoStatusReplyEnabled,
   isAutoStatusReactionEnabled,
+  pruneAutoStatusCache,
 } from './features/autostatus.js';
 import {
   handleQuiz,
@@ -153,10 +155,12 @@ import { handleTextImg }                           from './features/textimg.js';
 import { handleLyrics }                            from './features/lyrics.js';
 import {
   isViewOnceEnabled, setViewOnce, handleViewOnce, handleVvCommand, cacheViewOnceMessage,
+  pruneViewOnceCache,
 } from './features/viewonce.js';
 import {
   isAntiDeleteEnabled, setAntiDelete,
   cacheIncomingMessage, handleAntiDelete,
+  pruneAntiDeleteCache,
 } from './features/antidelete.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
@@ -302,7 +306,7 @@ async function getBaileysVersion() {
 
 // ── Temp File Cleanup ──────────────────────────────────────────────────────────
 
-const TEMP_MAX_AGE_MS = 60 * 60 * 1000;
+const TEMP_MAX_AGE_MS = 15 * 60 * 1000;
 
 export function cleanTempFiles() {
   if (!existsSync(TEMP_DIR)) return 0;
@@ -322,6 +326,73 @@ export function cleanTempFiles() {
   } catch {}
   if (deleted > 0) console.log(`🧹 Cleaned ${deleted} old temp file(s).`);
   return deleted;
+}
+
+export function runMemoryCleanup({ aggressive = false } = {}) {
+  const beforeMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
+  let freedEntries = 0;
+  let audioBytesFreed = 0;
+
+  try {
+    const ad = pruneAntiDeleteCache({ aggressive });
+    freedEntries += ad.entriesRemoved;
+    audioBytesFreed += ad.audioBytesFreed;
+  } catch {}
+  try { freedEntries += pruneViewOnceCache({ aggressive }); } catch {}
+  try { freedEntries += pruneChatbotHistories({ aggressive }); } catch {}
+  try { freedEntries += pruneAIHistories({ aggressive }); } catch {}
+  try { freedEntries += pruneAutoStatusCache({ aggressive }); } catch {}
+  try { freedEntries += pruneAutoReplyHistory({ aggressive }); } catch {}
+
+  const activePhones = new Set([...sessions.keys(), ...startingSessions.keys()]);
+  for (const [phone, seenMap] of _seenByPhone) {
+    const before = seenMap.size;
+    if (!activePhones.has(phone)) {
+      _seenByPhone.delete(phone);
+      freedEntries += before;
+    } else {
+      pruneSeenSet(seenMap);
+      if (aggressive && seenMap.size > 2000) {
+        const drop = seenMap.size - 2000;
+        let i = 0;
+        for (const id of seenMap.keys()) {
+          if (i++ >= drop) break;
+          seenMap.delete(id);
+        }
+      }
+      freedEntries += Math.max(0, before - seenMap.size);
+    }
+  }
+  for (const [phone, contacts] of contactNameCache) {
+    const before = contacts.size;
+    if (!activePhones.has(phone)) {
+      contactNameCache.delete(phone);
+      freedEntries += before;
+    } else if (aggressive && contacts.size > 500) {
+      const drop = contacts.size - 500;
+      let i = 0;
+      for (const jid of contacts.keys()) {
+        if (i++ >= drop) break;
+        contacts.delete(jid);
+      }
+      freedEntries += Math.max(0, before - contacts.size);
+    }
+  }
+  const cooldownCutoff = Date.now() - 10 * 60 * 1000;
+  for (const [key, ts] of whatsappPairCooldowns) {
+    if (ts < cooldownCutoff) {
+      whatsappPairCooldowns.delete(key);
+      freedEntries++;
+    }
+  }
+
+  const tempDeleted = cleanTempFiles();
+  if (typeof global.gc === 'function') {
+    try { global.gc(); } catch {}
+  }
+  const afterMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
+  const audioMBFreed = Number((audioBytesFreed / (1024 * 1024)).toFixed(1));
+  return { beforeMB, afterMB, freedEntries, audioMBFreed, tempDeleted };
 }
 
 // ── Signal-session repair (fixes Bad MAC corruption) ──────────────────────────
@@ -1707,6 +1778,11 @@ function makeRateLimiter() {
   const counts = new Map(); // jid → { count, resetAt }
   return function isAllowed(jid) {
     const now  = Date.now();
+    if (counts.size > 200) {
+      for (const [key, entry] of counts) {
+        if (now > entry.resetAt) counts.delete(key);
+      }
+    }
     const slot = counts.get(jid);
     if (!slot || now > slot.resetAt) {
       counts.set(jid, { count: 1, resetAt: now + 60_000 });

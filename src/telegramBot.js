@@ -30,6 +30,7 @@ import {
   getSessionCount,
   isSessionActive,
   cleanTempFiles,
+  runMemoryCleanup,
   MAX_SESSIONS,
   BOT_NAME,
   PREFIX,
@@ -589,8 +590,17 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
   // ── /cleanup ────────────────────────────────────────────────────────────────
   bot.onText(/^\/cleanup$/, (msg) => {
     try {
-      const deleted = cleanTempFiles();
-      send(msg.chat.id, `🧹 *Cleanup done!* Deleted ${deleted} old temp file(s).`);
+      const res = typeof runMemoryCleanup === 'function'
+        ? runMemoryCleanup({ aggressive: true })
+        : { tempDeleted: cleanTempFiles(), freedEntries: 0, audioMBFreed: 0, beforeMB: 0, afterMB: 0 };
+      send(
+        msg.chat.id,
+        `🧹 *Cleanup done!*\n` +
+        `• Temp files deleted: ${res.tempDeleted}\n` +
+        `• Cache entries cleared: ${res.freedEntries}\n` +
+        `• Cached audio freed: ${res.audioMBFreed} MB\n` +
+        `• Memory (RSS): ${res.beforeMB} MB → ${res.afterMB} MB`,
+      );
     } catch (err) {
       send(msg.chat.id, `❌ *Cleanup error:* ${err.message}`);
     }

@@ -18,7 +18,7 @@ import { fork } from 'child_process';
 
 // The lightweight parent never opens WhatsApp or Telegram connections.
 // Each worker is a fresh Node process, so updates reload every imported module.
-let createSession, configureSessionPersistence, cleanTempFiles, stopSession, getSessions;
+let createSession, configureSessionPersistence, cleanTempFiles, runMemoryCleanup, stopSession, getSessions;
 let AUTH_BASE, MAX_SESSIONS, BOT_NAME, startTelegramBot, sendTelegramMessage;
 let telegramRuntime;
 
@@ -193,32 +193,43 @@ async function restoreSessions() {
   }
 }
 
-// ── Auto Cleanup ───────────────────────────────────────────────────────────────
+// ── Auto Cleanup & Container-Aware Memory Watchdog ─────────────────────────────
 
-// Run cleanup once on startup (after 10s) and every 30 minutes thereafter
-function startRuntimeTasks() {
-setTimeout(cleanTempFiles, 10_000);
-setInterval(cleanTempFiles, 30 * 60 * 1000);
-
-// ── Memory Watchdog ────────────────────────────────────────────────────────────
-// On a 1.48 GiB server, Node OOM-kills around 1.2–1.3 GiB RSS.
-// Log a warning at 800 MB and try to nudge the GC before we hit the wall.
-
-const MEM_WARN_BYTES = 800 * 1024 * 1024;  // 800 MB
-const MEM_CRIT_BYTES = 1050 * 1024 * 1024; // ~1.0 GB — last chance before OOM kill
-
-setInterval(() => {
-  const rss = process.memoryUsage().rss;
-  const mb  = Math.round(rss / 1024 / 1024);
-
-  if (rss >= MEM_CRIT_BYTES) {
-    console.warn(`🔴 [MEM] RSS ${mb} MB — CRITICAL. Forcing GC.`);
-    if (typeof global.gc === 'function') global.gc();
-  } else if (rss >= MEM_WARN_BYTES) {
-    console.warn(`🟡 [MEM] RSS ${mb} MB — high. Nudging GC.`);
-    if (typeof global.gc === 'function') global.gc();
+function readCgroupLimitBytes() {
+  for (const file of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const value = Number(readFileSync(file, 'utf8').trim());
+      if (Number.isFinite(value) && value > 0 && value < 2 ** 60) return value;
+    } catch {}
   }
-}, 5 * 60 * 1000); // every 5 minutes
+  return null;
+}
+
+function startRuntimeTasks() {
+  setTimeout(() => runMemoryCleanup?.({ aggressive: false }), 10_000);
+  setInterval(() => {
+    const res = runMemoryCleanup?.({ aggressive: false });
+    if (res && (res.freedEntries > 0 || res.tempDeleted > 0 || res.audioMBFreed > 0)) {
+      console.log(`🧹 [MEM] Periodic cleanup: freed ${res.freedEntries} cache entries, ${res.audioMBFreed} MB audio, ${res.tempDeleted} temp files (RSS ${res.beforeMB}→${res.afterMB} MB)`);
+    }
+  }, 10 * 60 * 1000);
+
+  const limitBytes = readCgroupLimitBytes();
+  const MEM_WARN_BYTES = limitBytes ? Math.round(limitBytes * 0.65) : 350 * 1024 * 1024;
+  const MEM_CRIT_BYTES = limitBytes ? Math.round(limitBytes * 0.80) : 500 * 1024 * 1024;
+
+  setInterval(() => {
+    const rss = process.memoryUsage().rss;
+    const mb  = Math.round(rss / (1024 * 1024));
+
+    if (rss >= MEM_CRIT_BYTES) {
+      const res = runMemoryCleanup?.({ aggressive: true });
+      console.warn(`🔴 [MEM] RSS ${mb} MB — CRITICAL. Aggressive cleanup ran (${res?.beforeMB ?? mb}→${res?.afterMB ?? mb} MB, freed ${res?.freedEntries ?? 0} entries, ${res?.audioMBFreed ?? 0} MB audio).`);
+    } else if (rss >= MEM_WARN_BYTES) {
+      const res = runMemoryCleanup?.({ aggressive: true });
+      console.warn(`🟡 [MEM] RSS ${mb} MB — high. Cleanup ran (${res?.beforeMB ?? mb}→${res?.afterMB ?? mb} MB, freed ${res?.freedEntries ?? 0} entries).`);
+    }
+  }, 2 * 60 * 1000); // every 2 minutes
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────────
@@ -263,7 +274,7 @@ process.on('unhandledRejection', reason => {
 }
 
 async function runWorker() {
-  ({ createSession, configureSessionPersistence, cleanTempFiles, stopSession,
+  ({ createSession, configureSessionPersistence, cleanTempFiles, runMemoryCleanup, stopSession,
     getSessions, AUTH_BASE, MAX_SESSIONS, BOT_NAME } = await import('./whatsapp.js'));
   ({ startTelegramBot, sendTelegramMessage } = await import('./telegramBot.js'));
   printBanner();
@@ -299,12 +310,14 @@ function supervise() {
   const launch = () => {
     if (stopping) return;
     const startedAt = Date.now();
+    const workerExecArgv = process.execArgv.filter(arg => !/^--(?:watch|inspect)/.test(arg));
+    if (!workerExecArgv.includes('--expose-gc')) workerExecArgv.push('--expose-gc');
     child = fork(entry, process.argv.slice(2), {
       cwd: join(__dirname, '..'),
       env: { ...process.env, QUEEN_BOT_WORKER: '1' },
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
       // A watch/inspector wrapper must not recursively propagate to children.
-      execArgv: process.execArgv.filter(arg => !/^--(?:watch|inspect)/.test(arg)),
+      execArgv: workerExecArgv,
     });
     let updateRestart = false;
     child.on('message', message => {
