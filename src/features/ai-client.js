@@ -1,3 +1,4 @@
+
 /**
  * Shared AI client for !ai and the automatic chatbot.
  *
@@ -153,7 +154,7 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
     ...[
       {
         name: 'David Gemini 3.1 Pro',
-        url: 'https://apis.davidcyriltech.my.id/endpoints/ai/#anonymous-chat',
+        url: 'https://apis.davidcyriltech.my.id/ai/gemini-3.1-pro',
         params: { prompt },
         headers: DAVID_HEADERS,
       },
@@ -162,6 +163,17 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
         url: 'https://apis.davidcyriltech.my.id/ai/claude-opus-4.5',
         params: { prompt },
         headers: DAVID_HEADERS,
+      },
+      {
+        name: 'David Anonymous Chat',
+        url: 'https://apis.davidcyriltech.my.id/ai/anonymous-chat',
+        params: { text: prompt },
+        headers: DAVID_HEADERS,
+      },
+      {
+        name: 'Siputzx Meta AI',
+        url: 'https://api.siputzx.my.id/api/ai/metaai',
+        params: { query: prompt },
       },
     ],
     {
