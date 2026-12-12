@@ -152,8 +152,8 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
     }] : []),
     ...[
       {
-        name: 'David Gemini 3.1 Pro',
-        url: 'https://apis.davidcyriltech.my.id/ai/gemini-3.1-pro',
+        name: 'David announces chat,
+        url: 'https://apis.davidcyriltech.my.id/endpoints/ai/#anonymous-chat',
         params: { prompt },
         headers: DAVID_HEADERS,
       },
