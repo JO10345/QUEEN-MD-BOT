@@ -159,7 +159,7 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
       },
       {
         name: 'David Claude Opus 4.5',
-        url: 'https://apis.davidcyriltech.my.id/ai/claude-opus-4.5',
+        url: 'https://apis.davidcyriltech.my.id/endpoints/ai/#anonymous-chat',
         params: { prompt },
         headers: DAVID_HEADERS,
       },
@@ -171,7 +171,7 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
     },
     {
       name: 'GPT fallback',
-      url: 'https://api.yupra.my.id/api/ai/gpt5',
+      url: 'https://api.siputzx.my.id/api/ai/metaai',
       params: { text: prompt },
     },
   ];
