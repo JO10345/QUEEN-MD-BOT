@@ -82,6 +82,7 @@ function normalizeSpotifyResults(data) {
   const rows = Array.isArray(data?.result) ? data.result :
     Array.isArray(data?.results) ? data.results :
     Array.isArray(data?.data) ? data.data :
+    Array.isArray(data?.result?.data) ? data.result.data :
     Array.isArray(data?.result?.tracks?.items) ? data.result.tracks.items :
     Array.isArray(data?.tracks?.items) ? data.tracks.items : [];
   const seen = new Set();
@@ -107,6 +108,12 @@ function normalizeSpotifyResults(data) {
 async function searchSpotify(query) {
   const davidKey = getDavidApiKey();
   const providers = [
+    {
+      name: 'botcahx',
+      url: 'https://api.botcahx.eu.org/api/search/spotify',
+      params: { query, apikey: process.env.BOTCAHX_API_KEY || 'GMauog6R' },
+      headers: undefined,
+    },
     {
       name: 'nexray',
       url: 'https://api.nexray.eu.cc/search/spotify',

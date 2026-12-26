@@ -1,8 +1,7 @@
-
 /**
  * Shared AI client for !ai and the automatic chatbot.
  *
- * Requested Gemini / Claude endpoints, then Nexray DeepSearch fallback.
+ * Nexray (Claude, Overchat, Lumin), then Okatsu, then David Cyril fallbacks.
  */
 
 import axios from 'axios';
@@ -51,6 +50,11 @@ export function textFromResponse(data) {
   if (!data || typeof data !== 'object' || data.error ||
       data.success === false || data.status === false ||
       (typeof data.status === 'number' && data.status >= 400)) return '';
+  // Some APIs return typed parts; keep the answer and drop hidden reasoning.
+  if (Array.isArray(data.answer)) {
+    const parts = data.answer.filter(item => item?.type === 'text' && typeof item.text === 'string');
+    return normalizeAssistantReply(parts.map(item => item.text).join('\n'));
+  }
   const contentText = (value) => Array.isArray(value)
     ? value.map(item => typeof item === 'string' ? item : item?.text || item?.content || '')
       .filter(Boolean).join('\n')
@@ -151,41 +155,23 @@ export async function getAssistantReply({ message, history = [], botName = 'Quee
       url: CUSTOM_URL,
       params: { prompt },
     }] : []),
-    ...[
-      {
-        name: 'David Gemini 3.1 Pro',
-        url: 'https://apis.davidcyriltech.my.id/ai/gemini-3.1-pro',
-        params: { prompt },
-        headers: DAVID_HEADERS,
-      },
-      {
-        name: 'David Claude Opus 4.5',
-        url: 'https://apis.davidcyriltech.my.id/ai/claude-opus-4.5',
-        params: { prompt },
-        headers: DAVID_HEADERS,
-      },
-      {
-        name: 'David Anonymous Chat',
-        url: 'https://apis.davidcyriltech.my.id/ai/anonymous-chat',
-        params: { text: prompt },
-        headers: DAVID_HEADERS,
-      },
-      {
-        name: 'Siputzx Meta AI',
-        url: 'https://api.siputzx.my.id/api/ai/metaai',
-        params: { query: prompt },
-      },
-    ],
-    {
-      name: 'Nexray DeepSearch',
-      url: 'https://api.nexray.eu.cc/ai/deepsearch',
+    ...['claude', 'overchat', 'lumin'].map(model => ({
+      name: `Nexray ${model}`,
+      url: `https://api.nexray.loc.cc/ai/${model}`,
       params: { text: prompt },
-    },
+    })),
     {
-      name: 'GPT fallback',
-      url: 'https://api.yupra.my.id/api/ai/gpt5',
-      params: { text: prompt },
+      name: 'Okatsu',
+      url: 'https://okatsu-rolezapiiz.vercel.app/ai/ask',
+      params: { q: prompt },
     },
+    // David's free tier is limited to a few requests per day without a key.
+    ...[['David DeepAI Standard', 'standard'], ['David DeepSeek', 'deepseek-v3.2']].map(([name, path]) => ({
+      name,
+      url: `https://apis.davidcyriltech.my.id/${path}`,
+      params: { prompt },
+      headers: DAVID_HEADERS,
+    })),
   ];
 
   const errors = [];

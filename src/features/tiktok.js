@@ -1,7 +1,7 @@
 /**
- * TikTok safe-v5: bounded disk download, one delivery at a time, no FFmpeg
- * previews, reclaimable-cache-aware memory guard, and Siputzx + Nexray +
- * David Cyril + TikWM fallback chain.
+ * TikTok safe-v6: bounded disk download, one delivery at a time, no FFmpeg
+ * previews, reclaimable-cache-aware memory guard. Fallback chain: Nexray (loc.cc),
+ * TikWM direct MP4, BotCahX, then Siputzx and the older providers.
  */
 import axios from 'axios';
 import { createWriteStream, mkdirSync, unlinkSync, readFileSync } from 'fs';
@@ -16,7 +16,10 @@ const MB = 1024 * 1024;
 const MAX_VIDEO_BYTES = 48 * MB;
 const DEFAULT_MIN_FREE_MB = 24;
 const DOCUMENT_THRESHOLD = 12 * MB;
-const BUILD = 'safe-v5';
+const BUILD = 'safe-v6';
+const BOTCAHX_KEY = process.env.BOTCAHX_API_KEY || 'GMauog6R';
+// Public TikWM file route (no API call): <base><video id>.mp4
+const TIKWM_DIRECT = 'https://tikwm.com/video/media/play/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 let activeDelivery = false;
 
@@ -28,10 +31,14 @@ function minFreeBytes(env = process.env) {
 
 export const TT_APIS = [
   process.env.TIKTOK_API_URL,
+  'https://api.nexray.loc.cc/downloader/tiktok',
+  TIKWM_DIRECT,
+  // Limited daily quota (shared with Spotify search): use only after free routes.
+  'https://api.botcahx.eu.org/api/dowloader/tiktok',
+  'https://api.siputzx.my.id/api/d/tiktok',
   'https://api.nexray.eu.cc/downloader/tiktok',
   'https://apis.davidcyriltech.my.id/download/tiktokv2',
   'https://apis.davidcyriltech.my.id/download/tiktok',
-  'https://api.siputzx.my.id/api/d/tiktok',
   'https://www.tikwm.com/api/',
 ].filter((value, index, values) => value && values.indexOf(value) === index);
 
@@ -43,6 +50,9 @@ function host(url) {
 }
 function isTikwm(url) { return ['tikwm.com', 'www.tikwm.com'].includes(host(url)); }
 function providerName(endpoint) {
+  if (endpoint === TIKWM_DIRECT) return 'tikwm-direct';
+  if (host(endpoint) === 'api.botcahx.eu.org') return 'botcahx-tiktok';
+  if (host(endpoint) === 'api.nexray.loc.cc') return 'nexray-loc-tiktok';
   if (host(endpoint) === 'api.siputzx.my.id') return 'siputzx-tiktok';
   if (host(endpoint) === 'api.nexray.eu.cc') return 'nexray-tiktok';
   if (host(endpoint) === 'apis.davidcyriltech.my.id') {
@@ -167,7 +177,31 @@ function headersFor(endpoint, api = false) {
   };
 }
 
+// Short links (vm./vt.) carry no video id, so read it from their redirects.
+// Only tiktok.com hosts are followed.
+async function resolveVideoId(url, http, signal) {
+  let current = url;
+  for (let hop = 0; hop < 4; hop++) {
+    const id = new URL(current).pathname.match(/\/(?:video|v)\/(\d{10,25})/)?.[1];
+    if (id) return id;
+    const response = await http.get(current, { maxRedirects: 0, timeout: 10_000, responseType: 'stream',
+      validateStatus: status => status >= 200 && status < 400,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]), headers: { 'User-Agent': UA } });
+    response.data?.destroy?.();
+    const location = response.headers?.location;
+    if (!location) break;
+    current = validInput(new URL(location, current).href);
+    if (!current) break;
+  }
+  throw failure('TT_EMPTY', 'Could not read the video id from this link', 'api');
+}
+
 async function requestMetadata(endpoint, url, http, signal) {
+  if (endpoint === TIKWM_DIRECT) {
+    checkMemory();
+    const id = await resolveVideoId(url, http, signal);
+    return { result: {}, candidates: [`${TIKWM_DIRECT}${id}.mp4`] };
+  }
   // The canonical www endpoint and normal form POST are public TikWM API
   // methods. Neither is guaranteed to work on a host that the service blocks.
   const variants = isTikwm(endpoint)
@@ -180,7 +214,8 @@ async function requestMetadata(endpoint, url, http, signal) {
     if (signal.aborted) throw failure('TT_TIMEOUT', 'Request timed out', 'api');
     try {
       checkMemory();
-      const params = isTikwm(endpoint) ? { url, hd: 0 } : { url };
+      const params = isTikwm(endpoint) ? { url, hd: 0 }
+        : host(endpoint) === 'api.botcahx.eu.org' ? { url, apikey: BOTCAHX_KEY } : { url };
       const options = { timeout: 15_000, maxContentLength: MB, maxBodyLength: MB,
         maxRedirects: 4, signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         headers: headersFor(endpoint, true) };
