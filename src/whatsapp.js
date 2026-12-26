@@ -927,7 +927,7 @@ function buildHelpText(category, botIsPublic = true, sessionId = '') {
     lines.push(`👀 Anti-ViewOnce ${voOn}  › ${P}antiview on/off  ·  ${P}viewonce on/off  ·  ${P}vv`);
     lines.push(`🗑️ Anti-Delete   ${adOn}  › ${P}antidelete on/off`);
     lines.push(`🎨 Customise  › ${P}setppbot · ${P}setbio · ${P}update`);
-    lines.push(`🔗 Pair a number  › ${P}pair <number>  ·  ${P}pair android <number> (personal)`);
+    lines.push(`🔗 Pair a number  › ${P}pair <number>  ·  ${P}pair android <number>`);
     lines.push(``);
     lines.push(`╰─────── ❀ ───────╯`);
     lines.push(`_♡ Powered by ${BOT_NAME} ♡_`);
@@ -2323,6 +2323,22 @@ async function sendWelcomeMessage(sock, phone) {
 
 // ── Session Factory ────────────────────────────────────────────────────────────
 
+const QR_STEPS = 'Open this QR on another screen, then on the phone: WhatsApp → Linked devices → Link a device → scan it.\n' +
+  'It refreshes every 20–60 seconds; scan the newest one. Personal WhatsApp only. Never share it.';
+
+export { QR_STEPS };
+
+// Accepts "android <number>", "<number> android" and "android code <number>".
+export function parsePairArgs(input) {
+  const rest = [...input];
+  const words = rest.map(token => token.toLowerCase());
+  const android = rest.length >= 2 && words.includes('android');
+  if (!android) return { companionMode: 'web', androidMethod: undefined, rest };
+  const androidMethod = words.includes('code') ? 'code' : 'qr';
+  return { companionMode: 'android', androidMethod,
+    rest: rest.filter((_, i) => !['android', 'code', 'qr'].includes(words[i])) };
+}
+
 export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') {
   const jid = msg.key?.remoteJid || '';
   const reply = text => sock.sendMessage(jid, { text }, { quoted: msg });
@@ -2334,20 +2350,14 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
   }
   const raw = String(args || '').trim();
   const tokens = raw.split(/\s+/).filter(Boolean);
-  let companionMode = 'web';
-  if (tokens.length >= 2 && tokens[0].toLowerCase() === 'android') {
-    companionMode = 'android';
-    tokens.shift();
-  } else if (tokens.length >= 2 && tokens[tokens.length - 1].toLowerCase() === 'android') {
-    companionMode = 'android';
-    tokens.pop();
-  }
+  const { companionMode, androidMethod, rest } = parsePairArgs(tokens);
+  tokens.splice(0, tokens.length, ...rest);
   const phone = tokens.join('').replace(/[+\s()-]/g, '');
   if (!/^[1-9]\d{6,14}$/.test(phone)) {
     return reply(
       `❌ Use *${PREFIX}pair <number>* with the country code.\n` +
       `Example: *${PREFIX}pair 923001234567*\n` +
-      `For personal WhatsApp view-once mode: *${PREFIX}pair android 923001234567* (not for WhatsApp Business).\n` +
+      `Android (view-once, personal WhatsApp): *${PREFIX}pair android <number>* (QR) or *${PREFIX}pair android code <number>*.\n` +
       `Do not include the local leading zero.`
     );
   }
@@ -2370,28 +2380,38 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
   });
   let connectedNoticeSent = false;
   let failureNotified = false;
-  const pairCmd = companionMode === 'android' ? `${PREFIX}pair android ${phone}` : `${PREFIX}pair ${phone}`;
+  const pairCmd = companionMode === 'android'
+    ? `${PREFIX}pair android ${androidMethod === 'code' ? 'code ' : ''}${phone}`
+    : `${PREFIX}pair ${phone}`;
+  let lastQrKey = null;
   const failure = () => {
     if (failureNotified) return;
     failureNotified = true;
     return notify(
-      `❌ Pairing could not complete. Wait a minute and try *${pairCmd}* again.` +
-      (companionMode === 'android' ? `\n_Note: Android mode only works on personal WhatsApp. For WhatsApp Business, use *${PREFIX}pair ${phone}*._` : '')
+      `❌ Pairing could not complete. Wait a minute and try *${pairCmd}* again.`
     );
   };
   try {
     await reply(
-      `⏳ Preparing ${companionMode === 'android' ? 'an Android-mode ' : 'a '}pairing code for *+${phone}*...` +
-      (companionMode === 'android' ? '\n_Personal WhatsApp only (WhatsApp Business rejects Android companion mode)._' : '')
+      `⏳ Preparing ${androidMethod === 'qr' ? 'an Android QR code' : 'a pairing code'} for *+${phone}*...`
     );
     await createSession(phone, {
       companionMode,
+      androidMethod,
+      onQR: androidMethod === 'qr' ? async png => {
+        const sent = await sock.sendMessage(jid, {
+          image: png,
+          caption: `📷 *Android QR for +${phone}*\n\n${QR_STEPS}\nNo second screen? Use *${PREFIX}pair android code ${phone}*.`,
+        });
+        if (lastQrKey) await sock.sendMessage(jid, { delete: lastQrKey }).catch(() => {});
+        lastQrKey = sent?.key || null;
+      } : undefined,
       onPairingCode: code => {
         connectedNoticeSent = false;
         failureNotified = false;
         const formatted = String(code).replace(/-/g, '').match(/.{1,4}/g)?.join('-') || code;
         return notify(
-          `🔑 *Pairing code for +${phone}*${companionMode === 'android' ? ' (Android mode)' : ''}\n\n\`${formatted}\`\n\n` +
+          `🔑 *Pairing code for +${phone}*\n\n\`${formatted}\`\n\n` +
           `On that phone: *WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead*.\n\n` +
           `Enter this code promptly. Only link an account you own or have permission to manage. Never share the code.`
         );
@@ -2404,7 +2424,7 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
         }
         if (connectedNoticeSent) return;
         connectedNoticeSent = true;
-        return notify(`✅ *+${phone} is connected!*${companionMode === 'android' ? ' (Android mode)' : ''}\nIt now appears in Telegram */sessions* alongside Telegram-paired sessions.\nSend *${PREFIX}help* from the linked account to see commands.`);
+        return notify(`✅ *+${phone} is connected!*\nIt now appears in Telegram */sessions* alongside Telegram-paired sessions.\nSend *${PREFIX}help* from the linked account to see commands.`);
       },
       onDisconnected: (number, reason) => {
         if (reason === 'version_rejected') {
@@ -2417,7 +2437,7 @@ export async function handleWhatsAppPairing(sock, msg, args, sessionPhone = '') 
         }
         if (reason === 'pairing_failed') return failure();
         if (reason === 'pairing_expired') {
-          return notify(`⌛ The pairing code expired. Send *${pairCmd}* again for a fresh code.`);
+          return notify(`⌛ The pairing code or QR expired. Send *${pairCmd}* again for a fresh one.`);
         }
         // Do not send a notification for each temporary reconnect.
       },
@@ -2442,10 +2462,40 @@ export async function createSession(phone, callbacks = {}) {
     if (callbacks?.companionMode) {
       setState('companion_mode', normalizeCompanionMode(callbacks.companionMode), phone);
     }
+    if (callbacks?.androidMethod) setState('android_method', callbacks.androidMethod, phone);
+    if (callbacks?.onQR) qrCallbacks.set(phone, callbacks.onQR);
+    else if (callbacks?.androidMethod) qrCallbacks.delete(phone);
     return await runWithSession(phone, () => openSession(phone, callbacks));
   } finally {
     startingSessions.delete(phone);
   }
+}
+
+// QR callbacks are kept per number so automatic reconnects can still use them.
+const qrCallbacks = new Map();
+
+export async function renderQrPng(text) {
+  const [{ default: QRCode }, { default: Level }, { default: sharp }] = await Promise.all([
+    import('qrcode-terminal/vendor/QRCode/index.js'),
+    import('qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel.js'),
+    import('sharp'),
+  ]);
+  const qr = new QRCode(-1, Level.L);
+  qr.addData(text);
+  qr.make();
+  const count = qr.getModuleCount(), scale = 8, quiet = 4;
+  const size = (count + quiet * 2) * scale;
+  const pixels = Buffer.alloc(size * size, 255);
+  for (let row = 0; row < count; row++) {
+    for (let col = 0; col < count; col++) {
+      if (!qr.isDark(row, col)) continue;
+      for (let y = 0; y < scale; y++) {
+        const start = (row + quiet) * scale + y;
+        pixels.fill(0, start * size + (col + quiet) * scale, start * size + (col + quiet + 1) * scale);
+      }
+    }
+  }
+  return sharp(pixels, { raw: { width: size, height: size, channels: 1 } }).png().toBuffer();
 }
 
 async function openSession(phone, {
@@ -2551,6 +2601,24 @@ async function openSession(phone, {
     }
   }
 
+  const resolvedMode = normalizeCompanionMode(companionMode || getState('companion_mode', 'web', phone));
+  const useQr = resolvedMode === 'android' && getState('android_method', 'qr', phone) !== 'code';
+  // QR linking must start clean: leftovers of an unfinished attempt make
+  // Baileys try to log in instead of registering. Linked sessions are kept.
+  if (useQr) {
+    let linked = false;
+    try {
+      const saved = JSON.parse(readFileSync(join(authDir, 'creds.json'), 'utf8'));
+      linked = !!(saved.registered || saved.account);
+    } catch (error) {
+      linked = error.code !== 'ENOENT';
+    }
+    if (!linked) {
+      rmSync(authDir, { recursive: true, force: true });
+      mkdirSync(authDir, { recursive: true });
+    }
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const version              = await getBaileysVersion();
 
@@ -2593,9 +2661,11 @@ async function openSession(phone, {
   sessionLogger.warn  = (obj, ...a) => { _checkMac(obj); return _origWarn(obj, ...a); };
   sessionLogger.error = (obj, ...a) => { _checkMac(obj); return _origError(obj, ...a); };
 
-  const resolvedMode = normalizeCompanionMode(companionMode || getState('companion_mode', 'web', phone));
+  // Code method: link with the normal web identity, then use Android after
+  // WhatsApp has accepted the link (state.creds.account is then present).
+  const useAndroid = resolvedMode === 'android' && (useQr || !!state.creds.account);
   if (resolvedMode === 'android') {
-    console.log(`📱 [${phone}] Using Android companion mode (personal WhatsApp only).`);
+    console.log(`📱 [${phone}] Android mode (${useQr ? 'QR link' : 'code link'}); identity: ${useAndroid ? 'Android' : 'Web until linked'}.`);
   }
   if (sessionGeneration.get(phone) !== generation) throw new Error('Session start was cancelled.');
   const sock = makeWASocket({
@@ -2608,7 +2678,7 @@ async function openSession(phone, {
     },
     // Default macOS/Chrome web fingerprint works on both Personal and Business
     // accounts. Optional Android mode is opt-in per personal session.
-    browser:                        resolvedMode === 'android' ? Browsers.android('13') : Browsers.macOS('Chrome'),
+    browser:                        useAndroid ? Browsers.android('13') : Browsers.macOS('Chrome'),
     generateHighQualityLinkPreview: false,          // saves bandwidth + less traffic scrutiny
     connectTimeoutMs:               60_000,
     defaultQueryTimeoutMs:          60_000,
@@ -2649,10 +2719,34 @@ async function openSession(phone, {
 
   const onSession = (event, handler) =>
     sock.ev.on(event, (...args) => runWithSession(phone, handler, ...args));
-  onSession('creds.update', saveCreds);
+  onSession('creds.update', async (...args) => {
+    // QR linking never sets "registered"; without it a restart would be
+    // treated as an unfinished pairing and the session could be deleted.
+    if (useQr && state.creds.account) state.creds.registered = true;
+    return saveCreds(...args);
+  });
 
-  onSession('connection.update', async ({ connection, lastDisconnect }) => {
+  onSession('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (sessions.get(phone) !== entry || sessionGeneration.get(phone) !== generation) return;
+    if (qr && useQr && !state.creds.account) {
+      try {
+        const png = await renderQrPng(qr);
+        if (sessions.get(phone) !== entry || sessionGeneration.get(phone) !== generation) return;
+        await qrCallbacks.get(phone)?.(png);
+      } catch (error) {
+        console.warn(`[${phone}] Could not deliver the QR code: ${error.message}`);
+      }
+      return;
+    }
+    // Unscanned QR: stop here instead of retrying and flooding the chat.
+    if (connection === 'close' && useQr && !state.creds.account && !intentionalStop.has(phone)) {
+      _teardownSocket(phone);
+      intentionalStop.delete(phone);
+      try { rmSync(authDir, { recursive: true, force: true }); } catch {}
+      qrCallbacks.delete(phone);
+      onDisconnected(phone, 'pairing_expired');
+      return;
+    }
     if (connection === 'open') {
       connectTime.value = Date.now(); // stamp the exact moment WA says "open"
       entry.status  = 'connected';
@@ -2931,7 +3025,14 @@ async function openSession(phone, {
     }
   });
 
-  if (!sock.authState.creds.registered) {
+  if (useQr && !state.creds.registered && !state.creds.account) {
+    entry.status = 'waiting_code';
+    if (!qrCallbacks.has(phone)) {
+      _teardownSocket(phone);
+      onDisconnected(phone, 'pairing_expired');
+      return;
+    }
+  } else if (!useQr && !sock.authState.creds.registered) {
     entry.status = 'waiting_code';
     await new Promise(r => setTimeout(r, 3000));
     if (sessions.get(phone) !== entry || sessionGeneration.get(phone) !== generation) return;

@@ -39,6 +39,8 @@ import {
   AUTH_BASE,
   hasSnapshot,
   restoreFromSnapshot,
+  parsePairArgs,
+  QR_STEPS,
 } from './whatsapp.js';
 import {
   isChatbotPmEnabled,
@@ -115,7 +117,8 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
       `🔌 *Slots:* ${getSessionCount()}/${MAX_SESSIONS}\n\n` +
       `📋 *Commands:*\n` +
       `• /pair \`<number>\` — pair a WhatsApp number (Personal & Business)\n` +
-      `• /pair \`android <number>\` — Android mode (Personal WhatsApp view-once)\n` +
+      `• /pair \`android <number>\` — Android QR (view-once)\n` +
+      `• /pair \`android code <number>\` — Android with a pairing code\n` +
       `• /unpair \`<number>\` — remove a session\n` +
       `• /backup \`<number>\` — download session backup file\n` +
       `• /reconnect \`<number>\` — force reconnect (fixes no-response)\n` +
@@ -173,22 +176,16 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
 
     const rawArg = (match[1] || '').trim();
     const parts = rawArg.split(/\s+/).filter(Boolean);
-    let companionMode = 'web';
-    if (parts.length >= 2 && parts[0].toLowerCase() === 'android') {
-      companionMode = 'android';
-      parts.shift();
-    } else if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === 'android') {
-      companionMode = 'android';
-      parts.pop();
-    }
-    const phone = normalizePhone(parts.join(''));
+    const { companionMode, androidMethod, rest } = parsePairArgs(parts);
+    const phone = normalizePhone(rest.join(''));
+    let lastQrId = null;
 
     if (!phone || phone.length < 7 || phone.length > 15) {
       return send(chatId,
         `❌ *Invalid number.*\n\n` +
         `Usage: \`/pair <number>\`\n` +
-        `Personal WhatsApp (view-once Android mode): \`/pair android <number>\`\n` +
-        `Example: \`/pair 2348012345678\`\n\n` +
+        `Example: \`/pair 2348012345678\`\n` +
+        `Android: \`/pair android <number>\` (QR) or \`/pair android code <number>\`\n\n` +
         `Include the country code, digits only (no + or spaces).`
       );
     }
@@ -209,16 +206,24 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
 
     send(chatId,
       `⏳ *Connecting to WhatsApp...*\n📱 Number: \`+${phone}\`` +
-      (companionMode === 'android' ? `\n🤖 Mode: Android (Personal WhatsApp only)` : '') +
+      (androidMethod ? `\n🤖 Android mode (${androidMethod === 'qr' ? 'QR code' : 'pairing code'}), personal WhatsApp only` : '') +
       `\n\n_Please wait..._`
     );
 
     try {
       await createSession(phone, {
         companionMode,
+        androidMethod,
+        onQR: androidMethod === 'qr' ? async (png) => {
+          const sent = await bot.sendPhoto(chatId, png,
+            { caption: `📷 Android QR for +${phone}\n\n${QR_STEPS}\nNo second screen? Use /pair android code ${phone}` },
+            { filename: 'qr.png', contentType: 'image/png' });
+          if (lastQrId) await bot.deleteMessage(chatId, lastQrId).catch(() => {});
+          lastQrId = sent?.message_id || null;
+        } : undefined,
         onPairingCode: (code) => {
           send(chatId,
-            `🔑 *Pairing Code for +${phone}*${companionMode === 'android' ? ' (Android mode)' : ''}\n\n` +
+            `🔑 *Pairing Code for +${phone}*\n\n` +
             `\`\`\`\n${code}\n\`\`\`\n\n` +
             `📲 *How to link:*\n` +
             `1. Open WhatsApp on your phone\n` +
@@ -226,7 +231,6 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
             `3. Tap *Link a Device*\n` +
             `4. Tap *"Link with phone number instead"*\n` +
             `5. Enter the code above ✅\n\n` +
-            (companionMode === 'android' ? `_Personal WhatsApp only. WhatsApp Business requires normal \`/pair ${phone}\`._\n` : '') +
             `_Code expires in a few minutes — enter it quickly!_`
           );
         },
@@ -236,7 +240,7 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
           if (_now - _last > CONN_NOTIFY_MS) {
             _lastConnNotify.set(phone, _now);
             send(chatId,
-              `✅ *Connected!* +${phone} is now live.${companionMode === 'android' ? ' (Android mode)' : ''}\n` +
+              `✅ *Connected!* +${phone} is now live.\n` +
               `JID: \`${jid}\`\n\n` +
               `A welcome message has been sent to the number.\n` +
               `Send \`${PREFIX}help\` in WhatsApp to see all commands.`
@@ -269,7 +273,7 @@ export function startTelegramBot({ onRemoveSession = () => {}, onSaveSession = (
               `To restore a session on a new server, copy the entire auth_info folder — not just creds.json.`
             );
           } else if (reason === 'pairing_expired') {
-            send(chatId, `⌛ *Pairing code expired for +${p}.*\nRun \`/pair ${p}\` again for a fresh code.`);
+            send(chatId, `⌛ *Pairing code or QR expired for +${p}.*\nRun \`/pair ${androidMethod === 'qr' ? 'android ' : androidMethod === 'code' ? 'android code ' : ''}${p}\` again.`);
           } else if (reason === 'pairing_failed') {
             send(chatId,
               `❌ *Pairing failed for +${p}*\n\n` +
